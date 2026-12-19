@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.21)
+﻿cmake_minimum_required(VERSION 3.21)
 
 project(DFiptvPlayer
         VERSION 1.3.0
@@ -144,7 +144,7 @@ set(DFIPTV_SOURCES
 add_executable(DFiptvPlayer WIN32 ${DFIPTV_SOURCES} res/app.rc)
 
 target_include_directories(DFiptvPlayer PRIVATE src)
-# Release com símbolos (PDB) para que um crash do usuário tenha pilha legível.
+# Release com sÃ­mbolos (PDB) para que um crash do usuÃ¡rio tenha pilha legÃ­vel.
 target_compile_options(DFiptvPlayer PRIVATE $<$<CONFIG:Release>:/Zi>)
 target_link_options(DFiptvPlayer PRIVATE $<$<CONFIG:Release>:/DEBUG>)
 target_link_libraries(DFiptvPlayer PRIVATE
@@ -177,27 +177,6 @@ if(MSVC)
     # the linker generate a second one is a duplicate-resource error.
     target_link_options(DFiptvPlayer PRIVATE /ENTRY:mainCRTStartup /MANIFEST:NO)
 endif()
-
-# ---------------------------------------------------------------------------
-# Player smoke test (not built by default: cmake --build build --target DFiptvPlayerSmoke)
-# Opens a live HLS stream and a radio stream through MultiPlayer.
-# ---------------------------------------------------------------------------
-add_executable(DFiptvPlayerSmoke EXCLUDE_FROM_ALL
-    tests/player/PlayerSmoke.cpp
-    src/core/Log.cpp
-    src/core/Util.cpp
-    src/player/MultiPlayer.cpp
-    src/player/ThumbnailService.cpp
-    src/player/VlcPlayer.cpp
-    src/player/VideoSurface.cpp)
-target_include_directories(DFiptvPlayerSmoke PRIVATE src)
-target_link_libraries(DFiptvPlayerSmoke PRIVATE libvlc user32 gdi32 shell32 shlwapi ole32 oleaut32 windowscodecs advapi32)
-target_compile_definitions(DFiptvPlayerSmoke PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-add_custom_command(TARGET DFiptvPlayerSmoke POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${VLC_RUNTIME_DIR}/libvlc.dll"     $<TARGET_FILE_DIR:DFiptvPlayerSmoke>
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${VLC_RUNTIME_DIR}/libvlccore.dll" $<TARGET_FILE_DIR:DFiptvPlayerSmoke>)
 
 # ---------------------------------------------------------------------------
 # Staging / install

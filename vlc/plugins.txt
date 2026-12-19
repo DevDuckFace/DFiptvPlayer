@@ -75,6 +75,7 @@ audio_mixer/libinteger_mixer_plugin.dll
 # --- video: saida, chroma e filtros -----------------------------------------
 video_output/libdirect3d11_plugin.dll
 video_output/libdirect3d9_plugin.dll
+video_output/libdrawable_plugin.dll     # vout "drawable": desenha dentro da HWND dada pelo app (set_hwnd)
 video_output/libgl_plugin.dll
 video_output/libwgl_plugin.dll
 video_output/libglwin32_plugin.dll
