@@ -1,0 +1,100 @@
+# Lista branca dos plugins da libVLC 3.0.21 usados pelo DFiptvPlayer.
+# Uma entrada por linha, relativa a plugins\ (barras "/" ou "\" tanto faz).
+# Usada por: CMake (build de desenvolvimento) e installer/src/VlcRuntime.cpp
+# (instalação: só estes arquivos saem do zip oficial). Linhas com # são comentário.
+# Mudou a lista? Rode os testes de formato: tests/player/README.txt (PluginCheck).
+
+# --- access: rede e arquivos ---------------------------------------------
+access/libhttp_plugin.dll          # HTTP
+access/libhttps_plugin.dll         # HTTPS (usa misc/libgnutls)
+access/libtcp_plugin.dll           # socket TCP base
+access/libudp_plugin.dll           # UDP
+access/librtp_plugin.dll           # RTP
+access/liblive555_plugin.dll       # RTSP
+access/libaccess_realrtsp_plugin.dll  # RTSP alternativo (Real)
+access/libsdp_plugin.dll           # SDP (RTSP/RTP)
+access/libfilesystem_plugin.dll    # arquivos locais
+# RTMP: nao existe plugin RTMP (avio) neste pacote 3.0.21; ver ARQUITETURA.md.
+
+# --- stream_filter: cache de rede (HLS/DASH/HTTP) -------------------------
+stream_filter/libcache_read_plugin.dll
+stream_filter/libcache_block_plugin.dll
+stream_filter/libprefetch_plugin.dll
+
+# --- demux -----------------------------------------------------------------
+demux/libadaptive_plugin.dll       # HLS e MPEG-DASH
+demux/libplaylist_plugin.dll       # M3U / M3U8
+demux/libts_plugin.dll             # MPEG-TS
+demux/libps_plugin.dll             # MPEG-PS
+demux/libes_plugin.dll             # elementary streams (AAC/MP3 brutos)
+demux/librawaud_plugin.dll         # audio bruto (MP3, AAC ADTS)
+demux/libh26x_plugin.dll           # H.264/H.265 bruto
+demux/libmp4_plugin.dll            # MP4
+demux/libmkv_plugin.dll            # MKV
+demux/libavi_plugin.dll            # AVI
+demux/libmpgv_plugin.dll           # MPEG video
+
+# --- codec -----------------------------------------------------------------
+codec/libavcodec_plugin.dll        # FFmpeg (video e audio)
+codec/libfaad_plugin.dll           # AAC
+codec/libmpg123_plugin.dll         # MP3
+codec/liba52_plugin.dll            # AC-3
+codec/libdca_plugin.dll            # DTS
+codec/liblpcm_plugin.dll           # LPCM
+codec/libflac_plugin.dll           # FLAC
+codec/libopus_plugin.dll           # Opus
+codec/libvorbis_plugin.dll         # Vorbis
+codec/libpng_plugin.dll            # miniaturas (snapshot PNG)
+codec/libjpeg_plugin.dll           # miniaturas (snapshot JPEG)
+audio_filter/libmad_plugin.dll     # MAD (decodificador MP3 alternativo)
+
+# --- packetizer (todos os basicos) ------------------------------------------
+packetizer/libpacketizer_a52_plugin.dll
+packetizer/libpacketizer_av1_plugin.dll
+packetizer/libpacketizer_copy_plugin.dll
+packetizer/libpacketizer_dirac_plugin.dll
+packetizer/libpacketizer_dts_plugin.dll
+packetizer/libpacketizer_flac_plugin.dll
+packetizer/libpacketizer_h264_plugin.dll
+packetizer/libpacketizer_hevc_plugin.dll
+packetizer/libpacketizer_mlp_plugin.dll
+packetizer/libpacketizer_mpeg4audio_plugin.dll
+packetizer/libpacketizer_mpeg4video_plugin.dll
+packetizer/libpacketizer_mpegaudio_plugin.dll
+packetizer/libpacketizer_mpegvideo_plugin.dll
+packetizer/libpacketizer_vc1_plugin.dll
+
+# --- audio ------------------------------------------------------------------
+audio_output/libmmdevice_plugin.dll      # Windows Audio (MMDevice)
+audio_output/libdirectsound_plugin.dll   # DirectSound
+audio_output/libwasapi_plugin.dll        # WASAPI
+audio_filter/libaudio_format_plugin.dll  # conversor de formato de audio
+audio_mixer/libfloat_mixer_plugin.dll
+audio_mixer/libinteger_mixer_plugin.dll
+
+# --- video: saida, chroma e filtros -----------------------------------------
+video_output/libdirect3d11_plugin.dll
+video_output/libdirect3d9_plugin.dll
+video_output/libgl_plugin.dll
+video_output/libwgl_plugin.dll
+video_output/libglwin32_plugin.dll
+video_output/libvmem_plugin.dll          # saida em memoria (miniaturas/sem janela)
+d3d11/libdirect3d11_filters_plugin.dll
+d3d9/libdirect3d9_filters_plugin.dll
+video_chroma/libchain_plugin.dll
+video_chroma/libswscale_plugin.dll
+video_chroma/libgrey_yuv_plugin.dll
+video_chroma/libi420_yuy2_plugin.dll
+video_chroma/libi420_rgb_plugin.dll
+video_chroma/libi420_nv12_plugin.dll
+video_chroma/libi420_10_p010_plugin.dll
+video_chroma/libi422_i420_plugin.dll
+video_chroma/libi422_yuy2_plugin.dll
+video_chroma/libyuy2_i420_plugin.dll
+video_chroma/libyuy2_i422_plugin.dll
+video_filter/libdeinterlace_plugin.dll
+
+# --- misc ---------------------------------------------------------------------
+misc/libgnutls_plugin.dll          # TLS para HTTPS
+misc/liblogger_plugin.dll          # log do libVLC
+misc/libxml_plugin.dll             # XML (playlists/DASH)
