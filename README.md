@@ -1,5 +1,9 @@
 # DFiptvPlayer
 
+
+https://github.com/user-attachments/assets/80c24cf9-6bfd-4a51-bd48-2ecaa59c9925
+
+
 Player IPTV para Windows (cópia/evolução do DFTwitchStream). Carrega várias
 playlists M3U/M3U8 (TV ou rádio), navega por categorias (`group-title`), abre
 vários canais ao mesmo tempo e mantém uma aba de Favoritos.
