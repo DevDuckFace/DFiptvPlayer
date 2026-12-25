@@ -12,7 +12,10 @@
 
 #include "models/Playlist.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace dfiptv::storage {
@@ -45,10 +48,26 @@ public:
     // download nem parse: a UI parseia em segundo plano e chama isto na thread de UI.
     bool saveChannels(const std::string& id, const std::vector<models::Channel>& channels);
 
+    // Canais escondidos (hidden/<id>.json). Não apagam o cache: restaurar não baixa.
+    // load, saveChannels e reload já filtram os escondidos da memória.
+    bool hideChannels(const std::string& playlistId, const std::vector<std::string>& ids);
+    bool restoreHidden(const std::string& playlistId);
+    // Para checar de novo TODOS os canais, inclusive os escondidos. As três leem ou
+    // gravam arquivo: chame uma vez por checagem, não a cada quadro.
+    std::vector<models::Channel> allChannels(const std::string& playlistId) const;
+    std::unordered_set<std::string> hiddenIds(const std::string& playlistId) const;
+    // Troca o conjunto inteiro de escondidos numa gravação só e refaz a lista visível.
+    // Ids que não estão mais na playlist são descartados.
+    bool setHidden(const std::string& playlistId, const std::unordered_set<std::string>& ids);
+    size_t hiddenCount(const std::string& playlistId) const;
+    // Unix seconds da última checagem ("Checar playlist"); 0 = nunca.
+    int64_t lastChecked(const std::string& playlistId) const;
+    bool setLastChecked(const std::string& playlistId, int64_t unixSeconds);
+
     const std::string& dir() const { return m_dir; }
 
 private:
-    bool saveChannelCache(const models::Playlist& p) const;
+    bool saveChannelCache(const std::string& id, const std::vector<models::Channel>& channels) const;
 
     std::string m_dir;
     std::vector<models::Playlist> m_playlists;

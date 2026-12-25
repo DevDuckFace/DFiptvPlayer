@@ -12,7 +12,7 @@ namespace dfiptv::ui {
 class CellOverlay {
 public:
     enum class Action { Audio, Volume, Reload, Close, Fullscreen };
-    // `value` é o volume (0..200) quando a ação é Volume; 0 nas demais.
+    // `value` é o volume (0..100) quando a ação é Volume; 0 nas demais.
     using Callback = std::function<void(Action action, const std::string& id, int value)>;
 
     struct State {
@@ -32,7 +32,8 @@ public:
 
     // Mostra (ou atualiza) a barra no retângulo (clientX, clientY, width, height)
     // em coordenadas do cliente da janela principal. Entra com fade.
-    void show(const State& state, int clientX, int clientY, int width, int height);
+    // `scale`: escala do Windows. A barra ocupa os 40 px lógicos de baixo.
+    void show(const State& state, int clientX, int clientY, int width, int height, float scale);
     // Sai com fade (~400 ms) e esconde.
     void hide();
     // Esconde sem fade (modal, minimizar, outra seção).

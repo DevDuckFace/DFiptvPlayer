@@ -12,7 +12,8 @@ struct Response {
     int         status = 0;      // 0 means the request never reached the server
     std::string body;
     std::map<std::string, std::string> headers;
-    std::string error;           // populated when status == 0
+    std::string error;           // populated when status == 0, or when the body was cut short
+    std::string finalUrl;        // URL after redirects (base for relative references)
 
     bool ok() const { return status >= 200 && status < 300; }
 };
@@ -29,6 +30,14 @@ struct Request {
     std::string body;
     int         timeoutMs   = 20000;
     int         maxRedirect = 5;
+    // Limite de bytes lidos do corpo (0 = sem limite). Ao atingir, para de ler e
+    // devolve o que chegou: útil para streams ao vivo que nunca terminam.
+    size_t      maxBytes    = 0;
+    // Prazo total da transferência (0 = sem limite). Diferente de timeoutMs,
+    // que vale por operação do WinHTTP.
+    int         totalTimeoutMs = 0;
+    // Cancelamento: quando true, a leitura para e a resposta volta com error="cancelled".
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 // Blocking. Safe to call from any thread; calls share one WinHTTP session so

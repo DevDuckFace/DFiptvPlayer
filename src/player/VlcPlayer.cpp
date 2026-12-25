@@ -1,355 +1,581 @@
 #include "player/VlcPlayer.h"
-#include "core/Util.h"
+#include "core/I18n.h"
 #include "core/Log.h"
 
 #include <vlc/vlc.h>
 
+#include <windows.h>
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <set>
+#include <mutex>
+#include <thread>
 
 namespace dfiptv::player {
 
+using State = VlcPlayer::State;
+
+struct VlcPlayer::Core {
+    // --- pedidos (protegidos por `mutex`) ---
+    std::mutex              mutex;
+    std::condition_variable cv;
+    bool                    wake = false;       // ha algo novo para o worker olhar
+    bool                    quit = false;
+    enum class Cmd { None, Play, Stop } cmd = Cmd::None;
+    std::string             url;
+    Options                 options;
+    int                     pause = -1;         // -1 nada, 0 continuar, 1 pausar
+    int                     volume = 80;
+    bool                    wantAudio = true;
+    bool                    wantVideo = true;
+    std::deque<std::string> logs;
+    std::string             lastError;
+    void*                   hwnd = nullptr;
+
+    // --- estado (protegido por `stateMutex`; nunca chamar libvlc com ele) ---
+    // Enquanto `ignoreEvents`, os eventos sao do stream antigo e nao valem: vai de
+    // play()/stop() na UI ate o worker de fato iniciar a midia nova.
+    mutable std::mutex stateMutex;
+    State              state = State::Idle;
+    bool               ignoreEvents = true;
+    bool               hasVideo = false, playing = false, audioOff = true, gpu = false;
+    int                audioTracks = 0, outputVolume = -1, videoHeight = 0;
+
+    std::atomic<bool> executing{false};
+    std::atomic<bool> done{false};
+    std::atomic<bool> initFailed{false};
+
+    // --- so o worker ---
+    libvlc_media_player_t* mp = nullptr;
+    bool                   active = false;      // ha midia tocando/abrindo
+    int                    savedVideo = -1;
+    std::string            title;
+    int                    lastGpu = -1;
+    int                    loggedGpu = -1;      // -1 = ainda nao foi para o log
+    const unsigned         serial = nextSerial();
+
+    static unsigned nextSerial() { static std::atomic<unsigned> n{0}; return ++n; }
+
+    void poke() {
+        { std::lock_guard<std::mutex> lock(mutex); wake = true; }
+        cv.notify_one();
+    }
+    void resetSnapshotLocked() {
+        hasVideo = playing = gpu = false;
+        audioOff = true;
+        audioTracks = videoHeight = 0;
+        outputVolume = -1;
+    }
+
+    void run();
+    bool init();
+    void execPlay(const std::string& playUrl, const Options& opts);
+    void execStop();
+    void applyVideoTrack(bool video);
+    void refresh(bool audible, int wantedVolume, bool videoWanted);
+};
+
 namespace {
 
-// Maps libVLC's event ids onto our coarse state enum.
-void onVlcEvent(const libvlc_event_t* event, void* userData) {
-    auto* state = static_cast<std::atomic<VlcPlayer::State>*>(userData);
-    switch (event->type) {
-        case libvlc_MediaPlayerOpening:      state->store(VlcPlayer::State::Opening);   break;
-        case libvlc_MediaPlayerBuffering: {
-            // libVLC keeps sending buffering events while it plays, mostly at
-            // 100%, and never repeats the Playing event afterwards. Storing
-            // them verbatim left a healthy stream reading "Buffering" forever,
-            // which the watchdog then took for a stall and reconnected.
-            // A full cache means the picture is moving again.
-            const float cache = event->u.media_player_buffering.new_cache;
-            const VlcPlayer::State prev = state->load();
-            if (cache >= 100.0f) {
-                if (prev == VlcPlayer::State::Buffering) state->store(VlcPlayer::State::Playing);
-            } else if (prev != VlcPlayer::State::Paused) {
-                state->store(VlcPlayer::State::Buffering);
-            }
-            break;
-        }
-        case libvlc_MediaPlayerPlaying:      state->store(VlcPlayer::State::Playing);   break;
-        case libvlc_MediaPlayerPaused:       state->store(VlcPlayer::State::Paused);    break;
-        case libvlc_MediaPlayerStopped:      state->store(VlcPlayer::State::Stopped);   break;
-        case libvlc_MediaPlayerEndReached:   state->store(VlcPlayer::State::Ended);     break;
-        case libvlc_MediaPlayerEncounteredError: state->store(VlcPlayer::State::Error); break;
-        default: break;
+std::mutex                         g_refusalMutex;
+std::deque<VlcPlayer::TlsRefusal>  g_refusals;         // as ultimas kMaxRefusals
+std::atomic<unsigned>              g_refusalCount{0};
+constexpr size_t                   kMaxRefusals = 256;
+
+// Quais players decodificam na placa. O libVLC 3 nao diz; so o log dele. O decodificador
+// nasce na thread de entrada do player, que os eventos identificam (t_player), e dai em
+// diante as mensagens dele trazem o mesmo objeto. So para diagnostico.
+thread_local unsigned         t_player = 0;     // Core::serial
+std::mutex                    g_decoderMutex;
+std::map<uintptr_t, unsigned> g_decoderOwner;   // objeto do VLC -> player
+std::set<unsigned>            g_gpuPlayers;
+
+void noteDecoder(const libvlc_log_t* context, bool usingGpu) {
+    const char *name = nullptr, *header = nullptr;
+    uintptr_t object = 0;
+    libvlc_log_get_object(context, &name, &header, &object);
+    std::lock_guard lock(g_decoderMutex);
+    if (!usingGpu && t_player) g_decoderOwner[object] = t_player;
+    const auto owner = g_decoderOwner.find(object);
+    if (owner == g_decoderOwner.end()) return;
+    if (usingGpu) g_gpuPlayers.insert(owner->second);
+    else          g_gpuPlayers.erase(owner->second);
+}
+
+void forgetDecoders(unsigned player) {
+    std::lock_guard lock(g_decoderMutex);
+    std::erase_if(g_decoderOwner, [&](const auto& entry) { return entry.second == player; });
+    g_gpuPlayers.erase(player);
+}
+
+bool usesGpu(unsigned player) {
+    std::lock_guard lock(g_decoderMutex);
+    return g_gpuPlayers.count(player) != 0;
+}
+
+// Chamado por threads do libVLC para cada linha de log dele: tem de ser barato.
+// O VLC anota "resolving <servidor>" e negocia o TLS na mesma thread.
+void onVlcLog(void*, int, const libvlc_log_t* context, const char* format, va_list args) {
+    thread_local VlcPlayer::TlsRefusal current;
+    if (std::strncmp(format, "resolving %s", 12) == 0) {
+        const char* host = va_arg(args, const char*);
+        current.host = host ? host : "";
+        if (current.origin.empty()) current.origin = current.host;
+        return;
     }
+    if (std::strncmp(format, "looking for %s module", 21) == 0) {   // decodificador novo ou reiniciado
+        const char* what = va_arg(args, const char*);
+        if (what && std::strcmp(what, "video decoder") == 0) noteDecoder(context, false);
+        return;
+    }
+    if (std::strncmp(format, "Using %s for hardware decoding", 30) == 0) { noteDecoder(context, true); return; }
+    if (std::strncmp(format, "TLS handshake error", 19) != 0) return;
+    char line[256];
+    std::vsnprintf(line, sizeof line, format, args);
+    if (!std::strstr(line, "fatal alert") || current.host.empty()) return;   // rede, e nao recusa
+    std::lock_guard lock(g_refusalMutex);
+    g_refusals.push_back(current);
+    if (g_refusals.size() > kMaxRefusals) g_refusals.pop_front();
+    ++g_refusalCount;
+}
+
+// Uma unica instancia libVLC para todos os players, criada pelo primeiro worker
+// que precisar dela (~0,5 s) e mantida ate o fim do processo: recria-la a cada
+// "fechou o ultimo, abriu outro" custaria esse meio segundo de novo. O estado
+// fica no heap de proposito, para sobreviver a destruicao de estaticos.
+libvlc_instance_t* sharedInstance() {
+    static std::mutex& mutex = *new std::mutex;
+    static libvlc_instance_t* instance = nullptr;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!instance) {
+        const char* args[] = {
+            "--intf=dummy", "--no-video-title-show", "--no-osd", "--no-snapshot-preview",
+            "--no-stats", "--no-sub-autodetect-file", "--quiet",
+        };
+        instance = libvlc_new((int)(sizeof(args) / sizeof(args[0])), args);
+        if (instance) libvlc_log_set(instance, onVlcLog, nullptr);
+        if (instance) LOG_I("libVLC " + VlcPlayer::versionString() + " initialised");
+    }
+    return instance;
+}
+
+// Roda em threads do libVLC: so mexe no snapshot, nunca chama o libVLC de volta.
+void onVlcEvent(const libvlc_event_t* event, void* userData) {
+    auto* core = static_cast<VlcPlayer::Core*>(userData);
+    t_player = core->serial;
+    bool poke = false;
+    {
+        std::lock_guard<std::mutex> lock(core->stateMutex);
+        if (core->ignoreEvents) return;
+        State& state = core->state;
+        switch (event->type) {
+            case libvlc_MediaPlayerOpening:  state = State::Opening; break;
+            case libvlc_MediaPlayerBuffering:
+                // O libVLC manda Buffering o tempo todo enquanto toca e nao repete
+                // Playing depois; cache cheio significa que a imagem voltou a andar.
+                if (event->u.media_player_buffering.new_cache >= 100.0f) {
+                    if (state == State::Buffering) state = State::Playing;
+                } else if (state != State::Paused) {
+                    state = State::Buffering;
+                }
+                break;
+            case libvlc_MediaPlayerPlaying:          state = State::Playing; poke = true; break;
+            case libvlc_MediaPlayerPaused:           state = State::Paused;  break;
+            case libvlc_MediaPlayerStopped:          state = State::Stopped; break;
+            case libvlc_MediaPlayerEndReached:       state = State::Ended;   break;
+            case libvlc_MediaPlayerEncounteredError: state = State::Error;   break;
+            // Faixa nova: o worker precisa silencia-la (ou liga-la) ja.
+            case libvlc_MediaPlayerESAdded:
+            case libvlc_MediaPlayerESSelected:       poke = true; break;
+            default: break;
+        }
+    }
+    if (poke) core->poke();
 }
 
 } // namespace
 
-VlcPlayer::~VlcPlayer() { detach(); }
+// --- worker -------------------------------------------------------------------
+
+bool VlcPlayer::Core::init() {
+    libvlc_instance_t* instance = sharedInstance();
+    mp = instance ? libvlc_media_player_new(instance) : nullptr;
+    if (!mp) {
+        initFailed = true;
+        std::lock_guard<std::mutex> lock(mutex);
+        lastError = i18n::msg("player.vlc_init_failed");
+        LOG_E("nao foi possivel iniciar o libVLC (plugins ausentes?)");
+        return false;
+    }
+    libvlc_media_player_set_hwnd(mp, hwnd);
+    // DirectSound tem mudo e volume por player; no mmdevice eles sao do processo
+    // inteiro. Com isso trocar de canal nao mexe na faixa e o som sai na hora
+    // (religar a faixa levava ~1,5 s para encher o buffer de novo).
+    libvlc_audio_output_set(mp, "directsound");
+    libvlc_video_set_mouse_input(mp, 0);
+    libvlc_video_set_key_input(mp, 0);
+    if (libvlc_event_manager_t* events = libvlc_media_player_event_manager(mp)) {
+        const libvlc_event_e wanted[] = {
+            libvlc_MediaPlayerOpening,    libvlc_MediaPlayerBuffering,  libvlc_MediaPlayerPlaying,
+            libvlc_MediaPlayerPaused,     libvlc_MediaPlayerStopped,    libvlc_MediaPlayerEndReached,
+            libvlc_MediaPlayerEncounteredError, libvlc_MediaPlayerESAdded, libvlc_MediaPlayerESSelected,
+        };
+        for (libvlc_event_e e : wanted) libvlc_event_attach(events, e, onVlcEvent, this);
+    }
+    return true;
+}
+
+void VlcPlayer::Core::execStop() {
+    if (mp) libvlc_media_player_stop(mp);   // bloqueia ate o decoder encerrar
+    active = false;
+    savedVideo = -1;
+    lastGpu = loggedGpu = -1;
+    forgetDecoders(serial);
+}
+
+void VlcPlayer::Core::execPlay(const std::string& playUrl, const Options& opts) {
+    execStop();
+    title = opts.title;
+
+    auto fail = [&](const std::string& why) {
+        LOG_E(why);
+        { std::lock_guard<std::mutex> lock(mutex); lastError = i18n::msg("player.open_failed"); }
+        std::lock_guard<std::mutex> lock(stateMutex);
+        state = State::Error;
+    };
+    if (!mp) {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        state = State::Error;
+        return;
+    }
+
+    libvlc_media_t* media = libvlc_media_new_location(sharedInstance(), playUrl.c_str());
+    if (!media) { fail("cannot open " + playUrl); return; }
+
+    auto add = [&](const std::string& option) { libvlc_media_add_option(media, option.c_str()); };
+    if (!opts.httpReferrer.empty()) add(":http-referrer=" + opts.httpReferrer);
+    if (!opts.userAgent.empty())    add(":http-user-agent=" + opts.userAgent);
+    add(":http-reconnect");
+    if (opts.avoidFalseStart) add(kNoFalseStart);
+    // Cache curto deixa o ao vivo perto da borda.
+    const int cacheMs = opts.networkCacheMs > 0 ? opts.networkCacheMs : (opts.lowLatency ? 1200 : 4000);
+    add(":network-caching=" + std::to_string(cacheMs));
+    add(":adaptive-livedelay=2000");
+    if (opts.lowLatency) add(":clock-jitter=0");
+    add(":no-spu");   // sem desenho de legendas no pacote, o VLC tentaria a cada quadro
+    add(opts.hwDecode ? ":avcodec-hw=any" : ":avcodec-hw=none");
+    if (opts.decodeThreads > 0) add(":avcodec-threads=" + std::to_string(opts.decodeThreads));
+    // A melhor variante dentro dos tetos, desde o inicio. A logica padrao do VLC
+    // comeca pela pior e levou ~12 s para subir de 184p a 1080p no teste. O teto de
+    // bitrate vale tambem para playlists sem RESOLUTION, em que o de altura nao pega; se
+    // nenhuma variante couber, o "fixedrate" fica com a menor.
+    if (opts.maxKbps > 0) {
+        add(":adaptive-logic=fixedrate");
+        add(":adaptive-bw=" + std::to_string(opts.maxKbps * 1000 / 8192));   // em KiB/s
+    } else {
+        add(":adaptive-logic=highest");
+    }
+    if (opts.maxHeight > 0) add(":adaptive-maxheight=" + std::to_string(opts.maxHeight));
+    libvlc_media_player_set_media(mp, media);
+    libvlc_media_release(media);
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (quit || cmd != Cmd::None) return;   // ja ha um pedido mais novo
+        std::lock_guard<std::mutex> stateLock(stateMutex);
+        state = State::Opening;
+        ignoreEvents = false;
+    }
+    active = true;
+    if (libvlc_media_player_play(mp) != 0) { active = false; fail("libvlc_media_player_play failed"); return; }
+    LOG_I("libVLC playing " + playUrl);
+}
+
+// Liga ou desliga a faixa de video, sempre a partir do que o libVLC diz agora: em
+// HLS/TS o id da faixa muda no meio do stream e um id guardado deixa de valer.
+void VlcPlayer::Core::applyVideoTrack(bool video) {
+    const int current = libvlc_video_get_track(mp);
+    if (!video) {
+        if (current >= 0) { savedVideo = current; libvlc_video_set_track(mp, -1); }
+        return;
+    }
+    if (current >= 0) return;
+    libvlc_track_description_t* tracks = libvlc_video_get_track_description(mp);
+    int first = -1, chosen = -1;
+    for (libvlc_track_description_t* t = tracks; t; t = t->p_next) {
+        if (t->i_id < 0) continue;
+        if (first < 0) first = t->i_id;
+        if (t->i_id == savedVideo) chosen = savedVideo;
+    }
+    libvlc_track_description_list_release(tracks);
+    if (chosen < 0) chosen = first;
+    if (chosen >= 0) libvlc_video_set_track(mp, chosen);
+    savedVideo = -1;
+}
+
+void VlcPlayer::Core::refresh(bool audible, int wantedVolume, bool videoWanted) {
+    // O libVLC descarta o volume definido antes de existir saida de audio, entao
+    // confere sempre. O mesmo vale para o mudo.
+    int out = libvlc_audio_get_volume(mp);
+    if (out >= 0 && out != wantedVolume) {
+        libvlc_audio_set_volume(mp, wantedVolume);
+        out = wantedVolume;
+    }
+    if (libvlc_audio_get_mute(mp) != (audible ? 0 : 1)) libvlc_audio_set_mute(mp, audible ? 0 : 1);
+    const bool nowPlaying = libvlc_media_player_is_playing(mp) != 0;
+    const int  aTracks    = libvlc_audio_get_track_count(mp);
+    const bool aOff       = libvlc_audio_get_mute(mp) != 0;   // -1: ainda sem saida de audio
+    const bool vout       = libvlc_media_player_has_vout(mp) > 0;
+    const bool videoTrack = libvlc_video_get_track_count(mp) > 0;
+    // libvlc_video_get_size() devolve a primeira faixa, mas o HLS cria uma faixa
+    // nova a cada troca de variante: a atual e a ultima.
+    unsigned h = 0;
+    if (libvlc_media_t* media = vout ? libvlc_media_player_get_media(mp) : nullptr) {
+        libvlc_media_track_t** tracks = nullptr;
+        const unsigned n = libvlc_media_tracks_get(media, &tracks);
+        for (unsigned i = 0; i < n; ++i)
+            if (tracks[i]->i_type == libvlc_track_video && tracks[i]->video->i_height > 0)
+                h = tracks[i]->video->i_height;
+        if (n > 0) libvlc_media_tracks_release(tracks, n);
+        libvlc_media_release(media);
+    }
+
+    const bool onGpu = vout && usesGpu(serial);
+    // O VLC abre na CPU e passa para a placa logo depois: so vale o que se repetiu.
+    const bool steady = lastGpu == (int)onGpu;
+    lastGpu = vout ? onGpu : -1;
+    if (vout && h > 0 && steady && loggedGpu != (int)onGpu) {
+        loggedGpu = onGpu;
+        LOG_I("VlcPlayer: " + title + ": video " + std::to_string(h) + "p decodificado na " + (onGpu ? "GPU" : "CPU"));
+    }
+
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (ignoreEvents) return;   // a UI ja pediu outra midia
+    gpu = onGpu;
+    playing = nowPlaying; audioTracks = std::max(0, aTracks); audioOff = aOff;
+    outputVolume = out;
+    // Ter faixa de video nao basta para comecar: sem saida aberta a janela fica
+    // preta. Depois da primeira imagem, porem, a saida pode sumir por instantes
+    // (troca de comercial), e ai a janela deve ficar. Com o video desligado de
+    // proposito (aba escondida) vale o que ja se sabia.
+    if (videoWanted) hasVideo = vout || (hasVideo && videoTrack);
+    if (h > 0) videoHeight = (int)h;
+
+}
+
+void VlcPlayer::Core::run() {
+    init();
+    for (;;) {
+        Cmd c; std::string playUrl; Options opts; int pauseReq; int vol;
+        bool audio, video, leaving;
+        std::deque<std::string> lines;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            const auto ready = [&] { return wake || quit || cmd != Cmd::None; };
+            if (active) cv.wait_for(lock, std::chrono::milliseconds(250), ready);
+            else        cv.wait(lock, ready);
+            wake = false;
+            c = cmd; cmd = Cmd::None;
+            executing = c != Cmd::None;   // sob o lock: busy() nunca ve uma brecha
+            if (c == Cmd::Play) { playUrl = url; opts = options; }
+            pauseReq = pause; pause = -1;
+            vol = volume; audio = wantAudio; video = wantVideo;
+            leaving = quit;
+            lines.swap(logs);
+        }
+        for (const auto& line : lines) LOG_I(line);
+        if (leaving) break;
+
+        if (c == Cmd::Play) {
+            if (mp) {   // antes de tocar, para nenhum canal soar ao abrir
+                libvlc_audio_set_mute(mp, audio ? 0 : 1);
+                libvlc_audio_set_volume(mp, vol);
+            }
+            execPlay(playUrl, opts);
+        }
+        else if (c == Cmd::Stop) execStop();
+        executing = false;
+
+        if (active) {
+            if (pauseReq >= 0) libvlc_media_player_set_pause(mp, pauseReq);
+            applyVideoTrack(video);
+            refresh(audio, vol, video);
+        }
+    }
+    execStop();
+    if (mp) { libvlc_media_player_release(mp); mp = nullptr; }
+    done = true;
+}
+
+// --- fachada (thread de UI) ----------------------------------------------------
+
+unsigned VlcPlayer::tlsRefusalCount() { return g_refusalCount.load(); }
+
+std::vector<VlcPlayer::TlsRefusal> VlcPlayer::tlsRefusalsSince(unsigned count) {
+    std::lock_guard lock(g_refusalMutex);
+    const size_t fresh = std::min<size_t>(g_refusalCount.load() - count, g_refusals.size());
+    return {g_refusals.end() - (std::ptrdiff_t)fresh, g_refusals.end()};
+}
 
 std::string VlcPlayer::versionString() {
     const char* version = libvlc_get_version();
     return version ? version : "unknown";
 }
 
-namespace {
-
-// One libVLC instance shared by every player. Creating an instance loads the
-// plugin cache, the codec modules and their threads (~0.5 s and tens of MB),
-// which is wasted work for each extra tab when several streams are open;
-// media players are cheap and independent on top of a shared instance.
-std::mutex         g_instanceMutex;
-libvlc_instance_t* g_instance     = nullptr;
-int                g_instanceRefs = 0;
-
-libvlc_instance_t* acquireInstance() {
-    std::lock_guard<std::mutex> lock(g_instanceMutex);
-    if (!g_instance) {
-        // Plugins are found by default in <dir of libvlc.dll>\plugins, which is
-        // where the build stages them (with plugins.dat). VLC 3.0.21 no longer
-        // accepts --plugin-path, so it is not passed.
-        std::vector<const char*> args = {
-            "--intf=dummy",
-            "--no-video-title-show",
-            "--no-osd",
-            "--no-snapshot-preview",
-            "--no-stats",
-            "--no-sub-autodetect-file",
-            "--quiet",
-            "--no-xlib",
-        };
-        g_instance = libvlc_new((int)args.size(), args.data());
-        if (!g_instance) return nullptr;
-        LOG_I("libVLC " + VlcPlayer::versionString() + " initialised");
-    }
-    ++g_instanceRefs;
-    return g_instance;
-}
-
-void releaseInstance() {
-    std::lock_guard<std::mutex> lock(g_instanceMutex);
-    if (g_instanceRefs <= 0 || --g_instanceRefs > 0) return;
-    libvlc_release(g_instance);
-    g_instance = nullptr;
-}
-
-} // namespace
-
-bool VlcPlayer::attach(void* parentHwnd) {
-    if (!m_surface.create(parentHwnd)) return false;
-    if (m_instance) return true;
-
-    m_instance = acquireInstance();
-    if (!m_instance) {
-        m_lastError = "libvlc_new failed (plugins missing?)";
-        LOG_E(m_lastError);
-        return false;
-    }
-
-    m_player = libvlc_media_player_new(m_instance);
-    if (!m_player) {
-        m_lastError = "libvlc_media_player_new failed";
-        LOG_E(m_lastError);
-        releaseInstance();
-        m_instance = nullptr;
-        return false;
-    }
-
-    // Render into our child window rather than a window of VLC's own.
-    libvlc_media_player_set_hwnd(m_player, m_surface.handle());
-    libvlc_video_set_mouse_input(m_player, 0);
-    libvlc_video_set_key_input(m_player, 0);
-    libvlc_audio_set_volume(m_player, m_volume.load());
-
-    hookEvents();
-    return true;
-}
-
-void VlcPlayer::hookEvents() {
-    libvlc_event_manager_t* events = libvlc_media_player_event_manager(m_player);
-    if (!events) return;
-    const libvlc_event_e wanted[] = {
-        libvlc_MediaPlayerOpening,   libvlc_MediaPlayerBuffering,
-        libvlc_MediaPlayerPlaying,   libvlc_MediaPlayerPaused,
-        libvlc_MediaPlayerStopped,   libvlc_MediaPlayerEndReached,
-        libvlc_MediaPlayerEncounteredError,
-    };
-    for (libvlc_event_e e : wanted)
-        libvlc_event_attach(events, e, onVlcEvent, &m_state);
-}
-
-void VlcPlayer::detach() {
-    stop();
-    if (m_player) {
-        libvlc_media_player_release(m_player);
-        m_player = nullptr;
-    }
-    if (m_instance) {
-        releaseInstance();
-        m_instance = nullptr;
+VlcPlayer::~VlcPlayer() {
+    if (m_core && !closed()) {
+        beginClose();
+        waitClosed({this}, 1800);
     }
     m_surface.destroy();
 }
 
-void VlcPlayer::releaseMedia() {
-    if (m_media) {
-        libvlc_media_release(m_media);
-        m_media = nullptr;
-    }
-}
-
-bool VlcPlayer::play(const std::string& url, const Options& opts) {
-    if (!m_instance || !m_player) {
-        m_lastError = "libVLC is not initialised";
-        return false;
-    }
-
-    libvlc_media_player_stop(m_player);
-    releaseMedia();
-    m_savedVideoTrack = -1;   // a new stream starts with its video on
-    m_savedAudioTrack = -1;   // ...and its audio
-
-    m_media = libvlc_media_new_location(m_instance, url.c_str());
-    if (!m_media) {
-        m_lastError = "cannot open " + url;
-        LOG_E(m_lastError);
-        m_state = State::Error;
-        return false;
-    }
-
-    // Headers only when the channel supplies them (#EXTVLCOPT).
-    if (!opts.httpReferrer.empty())
-        libvlc_media_add_option(m_media, (":http-referrer=" + opts.httpReferrer).c_str());
-    if (!opts.userAgent.empty())
-        libvlc_media_add_option(m_media, (":http-user-agent=" + opts.userAgent).c_str());
-    libvlc_media_add_option(m_media, ":http-reconnect");
-
-    // A short network cache keeps live playback near the broadcast edge; VODs
-    // benefit from a larger one because seeking refills it.
-    int cacheMs = opts.networkCacheMs > 0 ? opts.networkCacheMs
-                                          : (opts.lowLatency ? 1200 : 4000);
-    libvlc_media_add_option(m_media, (":network-caching=" + std::to_string(cacheMs)).c_str());
-    libvlc_media_add_option(m_media, ":adaptive-livedelay=2000");
-    if (opts.lowLatency) libvlc_media_add_option(m_media, ":clock-jitter=0");
-    if (!opts.audioOutput.empty())
-        libvlc_media_add_option(m_media, (":aout=" + opts.audioOutput).c_str());
-
-    // Playing the master playlist lets VLC's adaptive demuxer own the stream,
-    // which is what survives Twitch swapping playlists at the end of an advert.
-    // The quality the user picked becomes a ceiling instead of a fixed URL.
-    if (opts.maxHeight > 0) {
-        libvlc_media_add_option(m_media,
-                                (":adaptive-maxheight=" + std::to_string(opts.maxHeight)).c_str());
-        libvlc_media_add_option(m_media, ":adaptive-logic=highest");
-    }
-
-    libvlc_media_player_set_media(m_player, m_media);
-    libvlc_media_player_set_hwnd(m_player, m_surface.handle());
-
-    m_volume = std::clamp(opts.volume, 0, 200);
-    libvlc_audio_set_volume(m_player, m_volume.load());
-
-    if (libvlc_media_player_play(m_player) != 0) {
-        m_lastError = "libvlc_media_player_play failed";
-        LOG_E(m_lastError);
-        m_state = State::Error;
-        return false;
-    }
-
-    m_currentUrl = url;
-    m_lastError.clear();
-    m_state = State::Opening;
-    // Visibility is driven by the UI thread each frame. Calling ShowWindow from
-    // the playback worker would cross into the window's owning thread and can
-    // deadlock if that thread is busy.
-    LOG_I("libVLC playing " + url);
+bool VlcPlayer::attach(void* parentHwnd) {
+    if (m_core) return true;
+    if (!m_surface.create(parentHwnd)) return false;
+    m_core = std::make_shared<Core>();
+    m_core->hwnd = m_surface.handle();
+    // Solta de proposito: o Core pertence tambem a ela, entao um stop preso na
+    // rede nunca segura o fechamento do app alem do prazo de waitClosed().
+    std::thread([core = m_core] { core->run(); }).detach();
     return true;
 }
 
+void VlcPlayer::play(const std::string& url, const Options& opts) {
+    if (!m_core) return;
+    {
+        std::lock_guard<std::mutex> lock(m_core->mutex);
+        m_core->cmd     = Core::Cmd::Play;   // substitui um play/stop ainda nao executado
+        m_core->url     = url;
+        m_core->options = opts;
+        m_core->volume  = std::clamp(opts.volume, 0, 200);
+        m_core->pause   = -1;
+        std::lock_guard<std::mutex> stateLock(m_core->stateMutex);
+        m_core->ignoreEvents = true;
+        m_core->state        = State::Opening;
+        m_core->resetSnapshotLocked();
+    }
+    m_core->cv.notify_one();
+}
+
 void VlcPlayer::stop() {
-    // Blocking: libVLC waits for the decoder to unwind. Callers must run this
-    // off the UI thread (see PlaybackQueue).
-    if (m_player) libvlc_media_player_stop(m_player);
-    releaseMedia();
-    m_savedVideoTrack = -1;
-    m_savedAudioTrack = -1;
-    m_currentUrl.clear();
-    m_state = State::Idle;
-}
-
-int VlcPlayer::audioTrackCount() const {
-    return m_player ? libvlc_audio_get_track_count(m_player) : 0;
-}
-
-bool VlcPlayer::hasVideo() const {
-    return m_player && libvlc_video_get_track_count(m_player) > 0;
-}
-
-bool VlcPlayer::playing() const {
-    if (!m_player) return false;
-    return libvlc_media_player_is_playing(m_player) != 0;
+    if (!m_core) return;
+    {
+        std::lock_guard<std::mutex> lock(m_core->mutex);
+        m_core->cmd = Core::Cmd::Stop;
+        std::lock_guard<std::mutex> stateLock(m_core->stateMutex);
+        m_core->ignoreEvents = true;
+        m_core->state        = State::Idle;
+        m_core->resetSnapshotLocked();
+    }
+    m_core->cv.notify_one();
 }
 
 void VlcPlayer::setPaused(bool paused) {
-    if (m_player) libvlc_media_player_set_pause(m_player, paused ? 1 : 0);
+    if (!m_core) return;
+    { std::lock_guard<std::mutex> lock(m_core->mutex); m_core->pause = paused ? 1 : 0; }
+    m_core->poke();
 }
 
-void VlcPlayer::togglePause() {
-    if (m_player) libvlc_media_player_pause(m_player);
+namespace {
+// Guarda o valor e acorda o worker so se mudou (chamado a cada quadro).
+template <class T>
+void setWanted(VlcPlayer::Core* core, T VlcPlayer::Core::*field, T value) {
+    if (!core) return;
+    {
+        std::lock_guard<std::mutex> lock(core->mutex);
+        if (core->*field == value) return;
+        core->*field = value;
+        core->wake = true;
+    }
+    core->cv.notify_one();
 }
-
-int VlcPlayer::outputVolume() const {
-    return m_player ? libvlc_audio_get_volume(m_player) : -1;
-}
+} // namespace
 
 void VlcPlayer::setVolume(int volume) {
-    m_volume = std::clamp(volume, 0, 200);
-    if (m_player) libvlc_audio_set_volume(m_player, m_volume.load());
+    setWanted(m_core.get(), &Core::volume, std::clamp(volume, 0, 200));
+}
+void VlcPlayer::setAudioEnabled(bool enabled)  { setWanted(m_core.get(), &Core::wantAudio, enabled); }
+void VlcPlayer::setVideoEnabled(bool enabled)  { setWanted(m_core.get(), &Core::wantVideo, enabled); }
+
+void VlcPlayer::log(const std::string& line) {
+    if (!m_core) return;
+    { std::lock_guard<std::mutex> lock(m_core->mutex); m_core->logs.push_back(line); }
+    m_core->poke();
 }
 
-void VlcPlayer::seekRelative(double seconds) {
-    if (!m_player || !seekable()) return;
-    libvlc_time_t now = libvlc_media_player_get_time(m_player);
-    if (now < 0) return;
-    libvlc_time_t target = now + (libvlc_time_t)(seconds * 1000.0);
-    libvlc_media_player_set_time(m_player, std::max<libvlc_time_t>(0, target));
+void VlcPlayer::beginClose() {
+    m_surface.setVisible(false);
+    if (!m_core) return;
+    {
+        std::lock_guard<std::mutex> lock(m_core->mutex);
+        m_core->quit = true;
+        std::lock_guard<std::mutex> stateLock(m_core->stateMutex);
+        m_core->ignoreEvents = true;
+        m_core->state = State::Idle;
+        m_core->resetSnapshotLocked();
+    }
+    m_core->cv.notify_one();
 }
 
-void VlcPlayer::setPosition(float fraction) {
-    if (!m_player || !seekable()) return;
-    libvlc_media_player_set_position(m_player, std::clamp(fraction, 0.0f, 1.0f));
-}
+bool VlcPlayer::closed() const { return !m_core || m_core->done.load(); }
 
-float VlcPlayer::position() const {
-    if (!m_player) return -1.0f;
-    return libvlc_media_player_get_position(m_player);
-}
-
-int64_t VlcPlayer::timeMs() const {
-    if (!m_player) return -1;
-    return (int64_t)libvlc_media_player_get_time(m_player);
-}
-
-int64_t VlcPlayer::lengthMs() const {
-    if (!m_player) return 0;
-    libvlc_time_t length = libvlc_media_player_get_length(m_player);
-    return length > 0 ? (int64_t)length : 0;
-}
-
-void VlcPlayer::syncAudio() {
-    if (!m_player) return;
-    const int current = libvlc_audio_get_volume(m_player);   // -1: no output yet
-    const int wanted  = m_volume.load();
-    if (current >= 0 && current != wanted) libvlc_audio_set_volume(m_player, wanted);
-}
-
-void VlcPlayer::setAudioEnabled(bool enabled) {
-    if (!m_player) return;
-    if (!enabled) {
-        if (m_savedAudioTrack.load() >= 0) return;          // already off
-        const int track = libvlc_audio_get_track(m_player);
-        if (track < 0) return;                              // no audio yet
-        m_savedAudioTrack = track;
-        libvlc_audio_set_track(m_player, -1);
-    } else {
-        const int track = m_savedAudioTrack.exchange(-1);
-        if (track >= 0) libvlc_audio_set_track(m_player, track);
-        // HLS/TS: o id salvo pode nao existir mais. Se a faixa continua desativada,
-        // usa a primeira faixa de audio valida da lista do libVLC.
-        if (libvlc_audio_get_track(m_player) == -1) {
-            libvlc_track_description_t* desc = libvlc_audio_get_track_description(m_player);
-            for (libvlc_track_description_t* d = desc; d; d = d->p_next) {
-                if (d->i_id >= 0) { libvlc_audio_set_track(m_player, d->i_id); break; }
-            }
-            libvlc_track_description_list_release(desc);
-        }
+bool VlcPlayer::waitClosed(const std::vector<VlcPlayer*>& players, int timeoutMs) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+        if (std::all_of(players.begin(), players.end(), [](VlcPlayer* p) { return p->closed(); })) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        // A janela do vout e filha da nossa: ao ser destruida, o VLC manda mensagem
+        // sincrona para esta thread. Dormir sem atende-la seria deadlock.
+        MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+        MSG msg;
+        PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
     }
 }
 
-void VlcPlayer::setVideoEnabled(bool enabled) {
-    if (!m_player) return;
-    if (!enabled) {
-        if (m_savedVideoTrack.load() >= 0) return;          // already off
-        const int track = libvlc_video_get_track(m_player);
-        if (track < 0) return;                              // no video yet
-        m_savedVideoTrack = track;
-        libvlc_video_set_track(m_player, -1);
-    } else {
-        const int track = m_savedVideoTrack.exchange(-1);
-        if (track >= 0) libvlc_video_set_track(m_player, track);
-    }
+namespace {
+template <class T>
+T peek(const VlcPlayer::Core* core, T VlcPlayer::Core::*field, T fallback) {
+    if (!core) return fallback;
+    std::lock_guard<std::mutex> lock(core->stateMutex);
+    return core->*field;
+}
+} // namespace
+
+State VlcPlayer::state() const           { return peek(m_core.get(), &Core::state, State::Idle); }
+bool  VlcPlayer::playing() const         { return peek(m_core.get(), &Core::playing, false); }
+bool  VlcPlayer::hasVideo() const        { return peek(m_core.get(), &Core::hasVideo, false); }
+int   VlcPlayer::audioTrackCount() const { return peek(m_core.get(), &Core::audioTracks, 0); }
+bool  VlcPlayer::audioDisabled() const   { return peek(m_core.get(), &Core::audioOff, true); }
+int   VlcPlayer::outputVolume() const    { return peek(m_core.get(), &Core::outputVolume, -1); }
+bool  VlcPlayer::gpuDecoding() const     { return peek(m_core.get(), &Core::gpu, false); }
+int   VlcPlayer::videoHeight() const     { return peek(m_core.get(), &Core::videoHeight, 0); }
+bool  VlcPlayer::initFailed() const      { return m_core && m_core->initFailed.load(); }
+
+bool VlcPlayer::busy() const {
+    if (!m_core) return false;
+    std::lock_guard<std::mutex> lock(m_core->mutex);
+    return m_core->cmd != Core::Cmd::None || m_core->executing.load();
 }
 
-void VlcPlayer::setMute(bool muted) {
-    if (m_player) libvlc_audio_set_mute(m_player, muted ? 1 : 0);
+int VlcPlayer::volume() const {
+    if (!m_core) return 0;
+    std::lock_guard<std::mutex> lock(m_core->mutex);
+    return m_core->volume;
 }
 
-bool VlcPlayer::audioDisabled() const {
-    return m_player && libvlc_audio_get_track(m_player) == -1;
-}
-
-bool VlcPlayer::isMuted() const {
-    return m_player && libvlc_audio_get_mute(m_player) == 1;
-}
-
-bool VlcPlayer::seekable() const {
-    return m_player && libvlc_media_player_is_seekable(m_player) != 0;
+std::string VlcPlayer::lastError() const {
+    if (!m_core) return {};
+    std::lock_guard<std::mutex> lock(m_core->mutex);
+    return m_core->lastError;
 }
 
 } // namespace dfiptv::player

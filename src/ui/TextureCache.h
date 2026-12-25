@@ -43,6 +43,14 @@ public:
     ImTextureID textureFromFile(const std::string& path, int* outWidth = nullptr,
                                 int* outHeight = nullptr);
 
+    // Same as textureFromFile(), but reads and decodes on a worker thread; returns
+    // 0 until the picture is ready. Used for the channel thumbnails.
+    ImTextureID textureFromFileAsync(const std::string& path, int* outWidth = nullptr,
+                                     int* outHeight = nullptr);
+
+    // Forgets one image, so the next request loads it again (thumbnail refreshed).
+    void invalidate(const std::string& key);
+
     // Uploads whatever finished decoding since the last frame. Render thread only.
     void processCompleted();
 
@@ -57,6 +65,7 @@ private:
         int          width     = 0;
         int          height    = 0;
         bool         failed    = false;
+        int          lastUsed  = 0;      // ImGui frame, for eviction
     };
     struct Decoded {
         std::string          url;
@@ -69,12 +78,15 @@ private:
     TextureCache() = default;
 
     void fetch(const std::string& url);
+    ImTextureID lookup(Entry& entry, int* outWidth, int* outHeight);
+    void evictOld();
 
     mutable std::mutex               m_mutex;
     std::unordered_map<std::string, Entry> m_entries;
     std::unordered_map<std::string, bool>  m_inFlight;
     std::vector<Decoded>             m_completed;
     std::atomic<int>                 m_activeFetches{0};
+    std::atomic<int>                 m_activeFiles{0};
     // Bumped by refreshLive(); part of the cache key (and of the fetch URL,
     // which the CDN ignores) so each refresh downloads the picture again. The
     // CDN itself keeps previews for up to 5 minutes, Twitch's own cadence.
@@ -83,8 +95,9 @@ private:
     std::unordered_map<std::string, std::string> m_liveLatest;
 
     // Twitch card art is small; a hard ceiling keeps VRAM bounded on long sessions.
-    static constexpr size_t kMaxEntries   = 512;
-    static constexpr int    kMaxConcurrent = 6;
+    static constexpr size_t kMaxEntries   = 900;
+    static constexpr int    kMaxConcurrent = 8;
+    static constexpr int    kMaxFileLoads  = 4;
 };
 
 // Decodes an encoded image (JPEG/PNG/etc.) into RGBA8 using WIC.

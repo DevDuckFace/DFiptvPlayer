@@ -57,21 +57,20 @@ bool VideoSurface::create(void* parentHwnd) {
 
     registerClassOnce();
     m_parent = parentHwnd;
-    m_hwnd = CreateWindowExW(0, kClassName, L"",
-                             WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+    // Born disabled: the picture is drawn by libVLC into a window of its own
+    // inside this one, and that window swallowed every click. Windows skips
+    // disabled windows (and everything inside them) when deciding who gets mouse
+    // input, so clicks go straight to the main window underneath, at the right
+    // coordinates. No parent notifications: with many streams open they make
+    // creating a window wait on the video threads.
+    m_hwnd = CreateWindowExW(WS_EX_NOPARENTNOTIFY, kClassName, L"",
+                             WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_DISABLED,
                              0, 0, 16, 16, (HWND)parentHwnd, nullptr,
                              GetModuleHandleW(nullptr), nullptr);
     if (!m_hwnd) {
         LOG_E("cannot create the video surface window");
         return false;
     }
-    // The picture is drawn by libVLC into a window of its own inside this one,
-    // and that window swallowed every click: selecting a grid tile, double-
-    // click to expand and the player controls never saw the mouse. Windows
-    // skips disabled windows (and everything inside them) when deciding who
-    // gets mouse input, so disabling the surface sends clicks straight to the
-    // main window underneath, at the right coordinates.
-    EnableWindow((HWND)m_hwnd, FALSE);
     return true;
 }
 

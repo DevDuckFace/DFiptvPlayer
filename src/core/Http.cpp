@@ -5,6 +5,8 @@
 #include <windows.h>
 #include <winhttp.h>
 
+#include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <memory>
 
@@ -96,8 +98,10 @@ bool performRequest(const Request& req, Handle& connection, Handle& request, Raw
     if (!connection) { out.error = lastErrorText("WinHttpConnect"); return false; }
 
     DWORD flags = WINHTTP_FLAG_REFRESH | (u.secure ? WINHTTP_FLAG_SECURE : 0);
+    // The #fragment is client-side only; servers may reject it.
+    const std::string target = u.path.substr(0, u.path.find('#'));
     request.reset(WinHttpOpenRequest(connection.get(), util::widen(req.method).c_str(),
-                                     util::widen(u.path).c_str(), nullptr,
+                                     util::widen(target.empty() ? "/" : target).c_str(), nullptr,
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
     if (!request) { out.error = lastErrorText("WinHttpOpenRequest"); return false; }
 
@@ -165,6 +169,23 @@ Url parseUrl(const std::string& url) {
     return out;
 }
 
+// Resolves "." and ".." segments (RFC 3986 5.2.4); the query is left alone.
+static std::string normalizePath(const std::string& pathAndQuery) {
+    const size_t end = std::min(pathAndQuery.find_first_of("?#"), pathAndQuery.size());
+    std::vector<std::string> out;
+    const auto parts = util::split(pathAndQuery.substr(0, end), '/');
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const bool last = i + 1 == parts.size();
+        if (parts[i] == "." || parts[i] == "..") {
+            if (parts[i] == ".." && out.size() > 1) out.pop_back();
+            if (last) out.push_back("");
+        } else {
+            out.push_back(parts[i]);
+        }
+    }
+    return util::join(out, "/") + pathAndQuery.substr(end);
+}
+
 std::string resolveRelative(const std::string& baseUrl, const std::string& ref) {
     if (ref.empty()) return baseUrl;
     if (util::startsWith(ref, "http://") || util::startsWith(ref, "https://")) return ref;
@@ -175,20 +196,31 @@ std::string resolveRelative(const std::string& baseUrl, const std::string& ref) 
     if ((base.secure && base.port != 443) || (!base.secure && base.port != 80))
         origin += ":" + std::to_string(base.port);
 
-    if (ref[0] == '/') return origin + ref;
+    if (util::startsWith(ref, "//")) return base.scheme + ":" + ref;
+    if (ref[0] == '/') return origin + normalizePath(ref);
 
     std::string dir = base.path;
     if (size_t q = dir.find('?'); q != std::string::npos) dir.resize(q);
+    if (ref[0] == '?') return origin + dir + ref; // keeps the base file name
     size_t slash = dir.find_last_of('/');
     dir = (slash == std::string::npos) ? "/" : dir.substr(0, slash + 1);
-    return origin + dir + ref;
+    return origin + normalizePath(dir + ref);
 }
 
 Response send(const Request& reqIn) {
     Response resp;
     Request  req = reqIn;
+    const auto started = std::chrono::steady_clock::now();
 
     for (int hop = 0; hop <= req.maxRedirect; ++hop) {
+        if (req.cancel && req.cancel->load()) { resp.error = "cancelled"; return resp; }
+        if (req.totalTimeoutMs > 0) {   // redirects share the same overall budget
+            const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count();
+            const long long left = req.totalTimeoutMs - used;
+            if (left <= 0) { resp.error = "timeout"; return resp; }
+            req.timeoutMs = (int)std::min<long long>(reqIn.timeoutMs, left);
+        }
         Handle connection, request;
         RawResult raw;
         if (!performRequest(req, connection, request, raw)) {
@@ -208,15 +240,30 @@ Response send(const Request& reqIn) {
         resp.status  = raw.status;
         resp.headers = raw.headers;
 
+        resp.finalUrl = req.url;
         DWORD available = 0;
         do {
+            if (req.cancel && req.cancel->load()) { resp.error = "cancelled"; break; }
+            if (req.totalTimeoutMs > 0 &&
+                std::chrono::steady_clock::now() - started > std::chrono::milliseconds(req.totalTimeoutMs)) {
+                resp.error = "timeout";   // body is truncated
+                break;
+            }
+            if (req.maxBytes > 0 && resp.body.size() >= req.maxBytes) break;
+
             available = 0;
-            if (!WinHttpQueryDataAvailable(request.get(), &available)) break;
+            if (!WinHttpQueryDataAvailable(request.get(), &available)) {
+                resp.error = lastErrorText("WinHttpQueryDataAvailable");
+                break;
+            }
             if (available == 0) break;
+            if (req.maxBytes > 0 && available > req.maxBytes - resp.body.size())
+                available = (DWORD)(req.maxBytes - resp.body.size());
             size_t offset = resp.body.size();
             resp.body.resize(offset + available);
             DWORD read = 0;
             if (!WinHttpReadData(request.get(), resp.body.data() + offset, available, &read)) {
+                resp.error = lastErrorText("WinHttpReadData");
                 resp.body.resize(offset);
                 break;
             }

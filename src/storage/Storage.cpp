@@ -5,10 +5,12 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <system_error>
+#include <unordered_set>
 
 namespace dfiptv::storage {
 namespace {
@@ -99,6 +101,54 @@ std::vector<Channel> readChannelCache(const fs::path& dir, const std::string& id
         return out;
     }
     for (const auto& item : j) out.push_back(channelFromJson(item));
+
+    // Versões antigas liam página da web como playlist. Se há linha de HTML no
+    // cache, tira as linhas soltas (sem #EXTINF, nome == url); canais de verdade ficam.
+    const auto isTag = [](const Channel& c) { return !c.url.empty() && c.url[0] == '<'; };
+    if (std::any_of(out.begin(), out.end(), isTag))
+        std::erase_if(out, [&](const Channel& c) { return isTag(c) || c.name == c.url; });
+    return out;
+}
+
+// Estado de "escondidos" de uma playlist, em hidden/<id>.json.
+struct HiddenState {
+    std::unordered_set<std::string> ids;
+    int64_t lastChecked = 0;
+};
+
+fs::path hiddenPath(const fs::path& dir, const std::string& id) {
+    return dir / "hidden" / (util::sanitizeFileName(id) + ".json");
+}
+
+HiddenState readHidden(const fs::path& dir, const std::string& id) {
+    HiddenState s;
+    std::string text;
+    if (!readFile(hiddenPath(dir, id), text)) return s;
+    json j = json::parse(text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        quarantine(hiddenPath(dir, id));
+        return s;
+    }
+    s.lastChecked = j.value("lastChecked", int64_t{0});
+    if (j.contains("hidden") && j["hidden"].is_array())
+        for (const auto& v : j["hidden"])
+            if (v.is_string()) s.ids.insert(v.get<std::string>());
+    return s;
+}
+
+bool writeHidden(const fs::path& dir, const std::string& id, const HiddenState& s) {
+    json arr = json::array();
+    for (const auto& v : s.ids) arr.push_back(v);
+    json root{{"lastChecked", s.lastChecked}, {"hidden", arr}};
+    return writeAtomic(hiddenPath(dir, id), root.dump(2, ' ', false, json::error_handler_t::replace));
+}
+
+std::vector<Channel> filterHidden(const std::vector<Channel>& in, const std::unordered_set<std::string>& hidden) {
+    if (hidden.empty()) return in;
+    std::vector<Channel> out;
+    out.reserve(in.size());
+    for (const auto& c : in)
+        if (!hidden.count(c.id)) out.push_back(c);
     return out;
 }
 
@@ -132,7 +182,7 @@ bool PlaylistStore::load() {
         p.isUrl = item.value("isUrl", false);
         p.type = typeFromStr(item.value("type", std::string("tv")));
         p.addedAt = item.value("addedAt", int64_t{0});
-        p.channels = readChannelCache(m_dir, p.id);
+        p.channels = filterHidden(readChannelCache(m_dir, p.id), readHidden(m_dir, p.id).ids);
         m_playlists.push_back(std::move(p));
     }
     return true;
@@ -149,13 +199,14 @@ bool PlaylistStore::save() const {
                        {"addedAt", p.addedAt}});
     }
     json root{{"version", 1}, {"playlists", arr}};
-    return writeAtomic(fs::path(m_dir) / "playlists.json", root.dump(2));
+    return writeAtomic(fs::path(m_dir) / "playlists.json", root.dump(2, ' ', false, json::error_handler_t::replace));
 }
 
-bool PlaylistStore::saveChannelCache(const Playlist& p) const {
+// O cache guarda a lista COMPLETA (inclusive escondidos) para restaurar sem download.
+bool PlaylistStore::saveChannelCache(const std::string& id, const std::vector<Channel>& channels) const {
     json arr = json::array();
-    for (const auto& c : p.channels) arr.push_back(channelToJson(c));
-    return writeAtomic(cachePath(m_dir, p.id), arr.dump());
+    for (const auto& c : channels) arr.push_back(channelToJson(c));
+    return writeAtomic(cachePath(m_dir, id), arr.dump(-1, ' ', false, json::error_handler_t::replace));
 }
 
 Playlist* PlaylistStore::find(const std::string& id) {
@@ -167,11 +218,68 @@ Playlist* PlaylistStore::find(const std::string& id) {
 std::string PlaylistStore::add(Playlist playlist) {
     if (playlist.id.empty()) playlist.id = util::randomHex(8);
     if (playlist.addedAt == 0) playlist.addedAt = util::unixNow();
+    const std::string id = playlist.id;
+    saveChannelCache(id, playlist.channels);
     m_playlists.push_back(std::move(playlist));
-    const Playlist& added = m_playlists.back();
-    saveChannelCache(added);
     save();
-    return added.id;
+    return id;
+}
+
+bool PlaylistStore::hideChannels(const std::string& playlistId, const std::vector<std::string>& ids) {
+    Playlist* p = find(playlistId);
+    if (!p) return false;
+    HiddenState s = readHidden(m_dir, playlistId);
+    for (const auto& id : ids) s.ids.insert(id);
+    if (!writeHidden(m_dir, playlistId, s)) return false;
+    p->channels = filterHidden(p->channels, s.ids);
+    return true;
+}
+
+bool PlaylistStore::restoreHidden(const std::string& playlistId) {
+    Playlist* p = find(playlistId);
+    if (!p) return false;
+    HiddenState s = readHidden(m_dir, playlistId);
+    s.ids.clear();
+    if (!writeHidden(m_dir, playlistId, s)) return false;
+    p->channels = readChannelCache(m_dir, playlistId); // cache tem a lista completa
+    return true;
+}
+
+std::vector<Channel> PlaylistStore::allChannels(const std::string& playlistId) const {
+    return readChannelCache(m_dir, playlistId);
+}
+
+std::unordered_set<std::string> PlaylistStore::hiddenIds(const std::string& playlistId) const {
+    return readHidden(m_dir, playlistId).ids;
+}
+
+bool PlaylistStore::setHidden(const std::string& playlistId, const std::unordered_set<std::string>& ids) {
+    Playlist* p = find(playlistId);
+    if (!p) return false;
+    const std::vector<Channel> full = readChannelCache(m_dir, playlistId);
+    if (full.empty()) return false; // sem a lista completa não dá para refazer a visível
+    HiddenState s = readHidden(m_dir, playlistId);
+    s.ids.clear();
+    for (const auto& c : full)
+        if (ids.count(c.id)) s.ids.insert(c.id);
+    if (!writeHidden(m_dir, playlistId, s)) return false;
+    p->channels = filterHidden(full, s.ids);
+    return true;
+}
+
+size_t PlaylistStore::hiddenCount(const std::string& playlistId) const {
+    return readHidden(m_dir, playlistId).ids.size();
+}
+
+int64_t PlaylistStore::lastChecked(const std::string& playlistId) const {
+    return readHidden(m_dir, playlistId).lastChecked;
+}
+
+bool PlaylistStore::setLastChecked(const std::string& playlistId, int64_t unixSeconds) {
+    if (!find(playlistId)) return false;
+    HiddenState s = readHidden(m_dir, playlistId);
+    s.lastChecked = unixSeconds;
+    return writeHidden(m_dir, playlistId, s);
 }
 
 bool PlaylistStore::rename(const std::string& id, const std::string& newName) {
@@ -187,6 +295,7 @@ bool PlaylistStore::remove(const std::string& id) {
         m_playlists.erase(it);
         std::error_code ec;
         fs::remove(cachePath(m_dir, id), ec);
+        fs::remove(hiddenPath(m_dir, id), ec);
         return save();
     }
     return false;
@@ -209,8 +318,8 @@ bool PlaylistStore::reload(const std::string& id, std::string* error) {
 bool PlaylistStore::saveChannels(const std::string& id, const std::vector<models::Channel>& channels) {
     Playlist* p = find(id);
     if (!p) return false;
-    p->channels = channels;
-    return saveChannelCache(*p);
+    p->channels = filterHidden(channels, readHidden(m_dir, id).ids);
+    return saveChannelCache(id, channels);
 }
 
 // ---------------------------------------------------------------------------
@@ -245,7 +354,7 @@ bool FavoritesStore::save() const {
     json arr = json::array();
     for (const auto& f : m_items) arr.push_back({{"id", f.id}, {"channel", channelToJson(f.channel)}});
     json root{{"version", 1}, {"favorites", arr}};
-    return writeAtomic(fs::path(m_dir) / "favorites.json", root.dump(2));
+    return writeAtomic(fs::path(m_dir) / "favorites.json", root.dump(2, ' ', false, json::error_handler_t::replace));
 }
 
 std::vector<std::string> FavoritesStore::ids() const {

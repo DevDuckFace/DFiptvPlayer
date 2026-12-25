@@ -2,8 +2,10 @@
 
 #include "core/Util.h"
 
-#define WIN32_LEAN_AND_MEAN
+#include "ui/Args.h"
+
 #include <windows.h>
+#include <dwmapi.h>
 #include <windowsx.h>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -26,18 +28,18 @@ constexpr int kFadeTickMs = 16;
 constexpr float kFadeInMs = 150.0f;
 constexpr float kFadeOutMs = 400.0f;
 
-// Retângulos dos controles, em pixels da barra.
-RECT audioRect(int)    { return RECT{6, 5, 38, 35}; }
-RECT sliderRect(int)   { return RECT{44, 14, 144, 26}; }
-RECT reloadRect(int w) { return RECT{w - 70, 5, w - 40, 35}; }
-RECT closeRect(int w)  { return RECT{w - 36, 5, w - 6, 35}; }
-RECT fullRect(int w)   { return RECT{w - 70 - 34, 5, w - 70 - 4, 35}; }
+// Controles em medidas lógicas (100%): a escala entra no desenho e no clique.
+constexpr float kBtn = 32.0f;
+struct Box { float x, w; };
+Box audioBox()          { return {4, kBtn}; }
+Box sliderBox()         { return {44, 92}; }
+Box closeBox(float w)   { return {w - 4 - kBtn, kBtn}; }
+Box reloadBox(float w)  { return {w - 4 - kBtn * 2, kBtn}; }
+Box fullBox(float w)    { return {w - 4 - kBtn * 3, kBtn}; }
+bool hasSlider(float w) { return w >= 250; }
+bool hit(Box b, float x) { return x >= b.x && x < b.x + b.w; }
 
-bool inRect(const RECT& r, int x, int y) {
-    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-}
-
-Gdiplus::Color rgba(int a, int r, int g, int b) { return Gdiplus::Color(a, r, g, b); }
+Gdiplus::Color rgba(BYTE a, BYTE r, BYTE g, BYTE b) { return Gdiplus::Color(a, r, g, b); }
 
 } // namespace
 
@@ -51,6 +53,8 @@ struct CellOverlay::Impl {
     void*        bits = nullptr;
     int          w = 0, h = 0;
     int          posX = 0, posY = 0;
+    float        scale = 1.0f;
+    int          hover = 0;                // 1 som, 2 tela cheia, 3 recarregar, 4 fechar
     State        state;
     State        drawn;                    // o que está desenhado no bitmap
     bool         dirty = true;
@@ -99,97 +103,109 @@ struct CellOverlay::Impl {
         dirty = true;
     }
 
-    // Desenha a barra inteira com GDI+ no bitmap (fundo preto 60%).
+    // Desenha a barra inteira com GDI+ no bitmap (degradê escuro, sem bordas).
     void render() {
         if (!mem || !gdiplus) return;
-        Gdiplus::Graphics g(mem);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+        using namespace Gdiplus;
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         g.Clear(rgba(0, 0, 0, 0));
-        Gdiplus::SolidBrush dim(rgba(153, 0, 0, 0));
-        g.FillRectangle(&dim, 0, 0, w, h);
+        g.ScaleTransform(scale, scale);
+        const float W = w / scale, H = static_cast<float>(kBarH), cy = H * 0.5f;
+        SolidBrush back(rgba(184, 10, 13, 18));
+        g.FillRectangle(&back, 0.0f, 0.0f, W + 1, H + 1);
 
-        const bool muted = state.muted;
-        const Gdiplus::Color accent = rgba(255, 47, 128, 237);   // #2F80ED
-        const Gdiplus::Color white = rgba(255, 255, 255, 255);
-        const Gdiplus::Color gray = rgba(255, 169, 180, 198);
+        const Color accent = rgba(255, 74, 147, 240), white = rgba(255, 255, 255, 255), gray = rgba(255, 190, 199, 214);
+        SolidBrush glow(rgba(46, 255, 255, 255));
+        auto halo = [&](int which, Box b) {
+            if (hover == which) g.FillEllipse(&glow, b.x + 1, cy - 15, 30.0f, 30.0f);
+        };
 
-        // Som: alto-falante; mudo = X vermelho.
+        // Som: alto-falante com ondas; mudo = riscado.
         {
-            Gdiplus::SolidBrush b(state.selected ? accent : gray);
-            Gdiplus::PointF pts[4] = {{12.0f, 15.0f}, {18.0f, 15.0f}, {24.0f, 10.0f}, {24.0f, 26.0f}};
-            g.FillPolygon(&b, pts, 4);
-            g.FillRectangle(&b, 9.0f, 15.0f, 5.0f, 7.0f);
-            if (muted) {
-                Gdiplus::Pen p(rgba(255, 230, 80, 80), 2.0f);
-                g.DrawLine(&p, 27.0f, 12.0f, 35.0f, 28.0f);
-                g.DrawLine(&p, 35.0f, 12.0f, 27.0f, 28.0f);
+            const Box b = audioBox();
+            halo(1, b);
+            const Color ink = state.muted ? rgba(255, 255, 128, 128) : state.selected ? accent : gray;
+            SolidBrush br(ink);
+            Pen pen(ink, 1.7f);
+            pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound);
+            const float x = b.x + 8;
+            const PointF pts[6] = {{x, cy - 3}, {x + 3.5f, cy - 3}, {x + 8, cy - 7}, {x + 8, cy + 7}, {x + 3.5f, cy + 3}, {x, cy + 3}};
+            g.FillPolygon(&br, pts, 6);
+            if (state.muted || !state.selected) {
+                g.DrawLine(&pen, x + 11, cy - 3, x + 17, cy + 3);
+                g.DrawLine(&pen, x + 17, cy - 3, x + 11, cy + 3);
+            } else {
+                g.DrawArc(&pen, x + 6, cy - 4, 7.0f, 8.0f, -55.0f, 110.0f);
+                g.DrawArc(&pen, x + 5, cy - 7.5f, 13.0f, 15.0f, -55.0f, 110.0f);
             }
         }
 
-        // Volume: trilho, parte preenchida e bolinha; número ao lado.
-        const RECT sr = sliderRect(w);
-        const float frac = std::clamp(static_cast<float>(state.volume) / 200.0f, 0.0f, 1.0f);
-        const float knobX = sr.left + frac * (sr.right - sr.left);
-        {
-            Gdiplus::Pen track(gray, 3.0f);
-            g.DrawLine(&track, static_cast<float>(sr.left), 20.0f, static_cast<float>(sr.right), 20.0f);
-            Gdiplus::Pen fill(accent, 3.0f);
-            g.DrawLine(&fill, static_cast<float>(sr.left), 20.0f, knobX, 20.0f);
-            Gdiplus::SolidBrush knob(white);
-            g.FillEllipse(&knob, knobX - 5.0f, 15.0f, 10.0f, 10.0f);
-        }
-        if (w >= 300) {
-            Gdiplus::Font font(L"Segoe UI", 8.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
-            Gdiplus::SolidBrush txt(white);
-            Gdiplus::StringFormat fmt;
-            fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-            fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-            const std::wstring vol = std::to_wstring(state.volume);
-            g.DrawString(vol.c_str(), -1, &font, Gdiplus::PointF(150.0f, 11.0f), &txt);
-            const float nameX = 190.0f;
-            const float nameW = static_cast<float>(w) - nameX - 120.0f;
-            if (nameW > 30.0f) {
-                const std::wstring name = util::widen(state.name);
-                g.DrawString(name.c_str(), -1, &font,
-                             Gdiplus::RectF(nameX, 10.0f, nameW, 20.0f), &fmt, &txt);
+        Font font(L"Segoe UI", 13.0f, FontStyleRegular, UnitPixel);
+        SolidBrush txt(white), dim(gray);
+        StringFormat fmt(StringFormatFlagsNoWrap);
+        fmt.SetTrimming(StringTrimmingEllipsisCharacter);
+        fmt.SetLineAlignment(StringAlignmentCenter);
+
+        float nameX = 44;
+        if (hasSlider(W)) {
+            const Box b = sliderBox();
+            const float frac = std::clamp(state.volume / 100.0f, 0.0f, 1.0f), knob = b.x + frac * b.w;
+            Pen track(rgba(110, 255, 255, 255), 3.0f), fill(accent, 3.0f);
+            track.SetStartCap(LineCapRound); track.SetEndCap(LineCapRound); fill.SetStartCap(LineCapRound);
+            g.DrawLine(&track, b.x, cy, b.x + b.w, cy);
+            if (knob > b.x + 1) g.DrawLine(&fill, b.x, cy, knob, cy);
+            g.FillEllipse(&txt, knob - 5.5f, cy - 5.5f, 11.0f, 11.0f);
+            nameX = b.x + b.w + 12;
+            if (W >= 330) {
+                g.DrawString(std::to_wstring(state.volume).c_str(), -1, &font, RectF(nameX, 0, 34, H), &fmt, &dim);
+                nameX += 36;
             }
         }
+        const float nameW = fullBox(W).x - 8 - nameX;
+        if (nameW > 40)
+            g.DrawString(util::widen(state.name).c_str(), -1, &font, RectF(nameX, 0, nameW, H), &fmt, &txt);
 
-        // Recarregar: seta circular. Fechar: X.
-        {
-            const RECT rr = reloadRect(w);
-            Gdiplus::Pen p(white, 1.8f);
-            g.DrawArc(&p, static_cast<float>(rr.left + 5), 12.0f, 16.0f, 16.0f, 40.0f, 280.0f);
-            Gdiplus::SolidBrush arrow(white);
-            Gdiplus::PointF tri[3] = {
-                {static_cast<float>(rr.left + 17), 9.0f},
-                {static_cast<float>(rr.left + 22), 14.0f},
-                {static_cast<float>(rr.left + 14), 15.0f}};
-            g.FillPolygon(&arrow, tri, 3);
-            {
-                // Tela cheia: quatro cantinhos (para fora = entrar, para dentro = sair).
-                const RECT fr = fullRect(w);
-                Gdiplus::Pen c(white, 1.8f);
-                const float x0 = fr.left + 8.0f, y0 = 11.0f, x1 = fr.left + 22.0f, y1 = 25.0f, k = 5.0f;
-                if (!state.fullscreen) {
-                    g.DrawLine(&c, x0, y0 + k, x0, y0); g.DrawLine(&c, x0, y0, x0 + k, y0);
-                    g.DrawLine(&c, x1 - k, y0, x1, y0); g.DrawLine(&c, x1, y0, x1, y0 + k);
-                    g.DrawLine(&c, x0, y1 - k, x0, y1); g.DrawLine(&c, x0, y1, x0 + k, y1);
-                    g.DrawLine(&c, x1 - k, y1, x1, y1); g.DrawLine(&c, x1, y1, x1, y1 - k);
-                } else {
-                    g.DrawLine(&c, x0 + k, y0, x0 + k + 2, y0 + 2); g.DrawLine(&c, x1 - k, y0, x1 - k - 2, y0 + 2);
-                    g.DrawLine(&c, x0 + k, y1, x0 + k + 2, y1 - 2); g.DrawLine(&c, x1 - k, y1, x1 - k - 2, y1 - 2);
+        Pen pen(white, 1.7f);
+        pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound);
+        {   // Tela cheia: cantos para fora (entrar) ou para dentro (sair).
+            const Box b = fullBox(W);
+            halo(2, b);
+            const float mx = b.x + b.w * 0.5f, o = state.fullscreen ? 2.5f : 6.5f, k = state.fullscreen ? 4.0f : -4.0f;
+            for (int sx = -1; sx <= 1; sx += 2)
+                for (int sy = -1; sy <= 1; sy += 2) {
+                    const float px = mx + sx * o, py = cy + sy * o;
+                    g.DrawLine(&pen, px, py, px + sx * k, py);
+                    g.DrawLine(&pen, px, py, px, py + sy * k);
                 }
-            }
-            const RECT cr = closeRect(w);
-            Gdiplus::Pen x(white, 1.8f);
-            g.DrawLine(&x, cr.left + 9.0f, 14.0f, cr.left + 21.0f, 26.0f);
-            g.DrawLine(&x, cr.left + 21.0f, 14.0f, cr.left + 9.0f, 26.0f);
         }
-        // Não há pixel de borda: a barra fica só em preto translúcido.
+        {   // Recarregar: seta circular.
+            const Box b = reloadBox(W);
+            halo(3, b);
+            const float mx = b.x + b.w * 0.5f;
+            g.DrawArc(&pen, mx - 6.5f, cy - 6.5f, 13.0f, 13.0f, -20.0f, 300.0f);
+            const PointF tri[3] = {{mx + 2.0f, cy - 4.2f}, {mx + 8.6f, cy - 8.0f}, {mx + 8.2f, cy - 1.2f}};
+            g.FillPolygon(&txt, tri, 3);
+        }
+        {
+            const Box b = closeBox(W);
+            halo(4, b);
+            const float mx = b.x + b.w * 0.5f;
+            g.DrawLine(&pen, mx - 5.5f, cy - 5.5f, mx + 5.5f, cy + 5.5f);
+            g.DrawLine(&pen, mx + 5.5f, cy - 5.5f, mx - 5.5f, cy + 5.5f);
+        }
         drawn = state;
         dirty = false;
+    }
+
+    int controlAt(float x) const {
+        const float W = w / scale;
+        if (hit(audioBox(), x)) return 1;
+        if (hit(fullBox(W), x)) return 2;
+        if (hit(reloadBox(W), x)) return 3;
+        if (hit(closeBox(W), x)) return 4;
+        return 0;
     }
 
     // Empurra o bitmap para a janela com o alpha atual (fade).
@@ -212,7 +228,7 @@ struct CellOverlay::Impl {
             KillTimer(hwnd, kFadeTimer);
             return;
         }
-        if (alpha >= target) KillTimer(hwnd, kFadeTimer);
+        if (alpha == target) KillTimer(hwnd, kFadeTimer);
         push();
     }
 
@@ -223,44 +239,46 @@ struct CellOverlay::Impl {
         SetTimer(hwnd, kFadeTimer, kFadeTickMs, nullptr);
     }
 
-    void setVolumeFromX(int x) {
-        const RECT sr = sliderRect(w);
-        const float frac = std::clamp(static_cast<float>(x - sr.left) / static_cast<float>(sr.right - sr.left), 0.0f, 1.0f);
-        const int vol = static_cast<int>(std::lround(frac * 200.0f));
-        state.volume = vol;
-        dirty = true;
-        if (owner && owner->m_callback) owner->m_callback(Action::Volume, state.id, vol);
-    }
     using Action = CellOverlay::Action;
 
+    void setVolumeFromX(float x) {
+        const Box b = sliderBox();
+        const int vol = static_cast<int>(std::lround(std::clamp((x - b.x) / b.w, 0.0f, 1.0f) * 100.0f));
+        state.volume = vol;
+        if (owner && owner->m_callback) owner->m_callback(Action::Volume, state.id, vol);
+        render();
+        push();
+    }
+
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        const float x = GET_X_LPARAM(lp) / scale;
         switch (msg) {
             case WM_MOUSEMOVE: {
                 lastMove = GetTickCount64();
-                if (dragging) {
-                    setVolumeFromX(GET_X_LPARAM(lp));
-                    render();
-                    push();
-                }
+                TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&t);
+                if (dragging) { setVolumeFromX(x); return 0; }
+                if (const int over = controlAt(x); over != hover) { hover = over; render(); push(); }
+                SetCursor(LoadCursorW(nullptr, hover ? IDC_HAND : IDC_ARROW));
                 return 0;
             }
+            case WM_MOUSELEAVE:
+                if (hover) { hover = 0; render(); push(); }
+                return 0;
             case WM_LBUTTONDOWN: {
                 lastMove = GetTickCount64();
-                const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-                if (inRect(sliderRect(w), x, y) || (inRect(RECT{sliderRect(w).left - 4, 0, sliderRect(w).right + 4, h}, x, y))) {
+                const Box sl = sliderBox();
+                if (hasSlider(w / scale) && x >= sl.x - 5 && x <= sl.x + sl.w + 5) {
                     dragging = true;
                     SetCapture(hwnd);
                     setVolumeFromX(x);
-                    render();
-                    push();
-                } else if (inRect(audioRect(w), x, y) && owner && owner->m_callback) {
-                    owner->m_callback(Action::Audio, state.id, 0);
-                } else if (inRect(fullRect(w), x, y) && owner && owner->m_callback) {
-                    owner->m_callback(Action::Fullscreen, state.id, 0);
-                } else if (inRect(reloadRect(w), x, y) && owner && owner->m_callback) {
-                    owner->m_callback(Action::Reload, state.id, 0);
-                } else if (inRect(closeRect(w), x, y) && owner && owner->m_callback) {
-                    owner->m_callback(Action::Close, state.id, 0);
+                    return 0;
+                }
+                static constexpr Action kActions[] = {Action::Audio, Action::Fullscreen, Action::Reload, Action::Close};
+                const int which = controlAt(x);
+                if (which && owner && owner->m_callback) {
+                    const std::string id = state.id;   // a ação pode trocar o estado
+                    owner->m_callback(kActions[which - 1], id, 0);
                 }
                 return 0;
             }
@@ -316,6 +334,10 @@ CellOverlay::CellOverlay(void* ownerHwnd) : m_impl(new Impl()) {
     m_impl->hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClassName, L"",
                                    WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
                                    GetModuleHandleW(nullptr), m_impl);
+    if (m_impl->hwnd && hasArg(L"--test-window")) {   // teste: não aparece para o usuário
+        BOOL cloak = TRUE;
+        DwmSetWindowAttribute(m_impl->hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    }
     if (m_impl->hwnd && m_impl->parent) SetWindowLongPtrW(m_impl->hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(m_impl->parent));
 }
 
@@ -323,16 +345,18 @@ CellOverlay::~CellOverlay() {
     delete m_impl;
 }
 
-void CellOverlay::show(const State& state, int clientX, int clientY, int width, int height) {
+void CellOverlay::show(const State& state, int clientX, int clientY, int width, int height, float scale) {
     if (!m_impl->hwnd || width <= 0) return;
     Impl& im = *m_impl;
-    im.ensureBitmap(width, kBarH);
+    const int barH = static_cast<int>(std::lround(kBarH * scale));
+    if (im.scale != scale) { im.scale = scale; im.dirty = true; }
+    im.ensureBitmap(width, barH);
     const bool changed = state.id != im.drawn.id || state.name != im.drawn.name ||
                          state.volume != im.drawn.volume || state.selected != im.drawn.selected ||
-                         state.muted != im.drawn.muted;
+                         state.muted != im.drawn.muted || state.fullscreen != im.drawn.fullscreen;
     im.state = state;
     im.posX = clientX;
-    im.posY = clientY + height - kBarH;   // parte de baixo da célula
+    im.posY = clientY + height - barH;   // parte de baixo da célula
     if (changed || im.dirty) im.render();
     if (im.target < 255.0f) im.startFade(255.0f);
     im.push();

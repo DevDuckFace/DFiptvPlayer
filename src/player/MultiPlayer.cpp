@@ -1,8 +1,10 @@
 #include "player/MultiPlayer.h"
+#include "core/I18n.h"
 #include "core/Log.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace dfiptv::player {
 
@@ -10,26 +12,71 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// Espera antes de reconectar: 2, 4, 8, 16 e depois 30 segundos.
-std::chrono::seconds retryDelay(int attempts) {
-    static const int steps[] = {2, 4, 8, 16, 30};
-    const int idx = std::clamp(attempts, 0, 4);
-    return std::chrono::seconds(steps[idx]);
-}
+constexpr int  kMaxOpening   = 3;                          // streams abrindo ao mesmo tempo
+constexpr int  kMaxFailures  = 5;                          // depois disso: fora do ar
+constexpr auto kOpenLimit    = std::chrono::seconds(15);   // abrir demorou mais: falhou
+constexpr auto kStallLimit   = std::chrono::seconds(25);   // parado no meio do stream: caiu
+constexpr auto kTlsRetryWindow = std::chrono::seconds(12); // recusa de TLS so explica falha logo ao abrir
+constexpr auto kStable       = std::chrono::seconds(10);   // tocou isso: zera as falhas
 
-// Um stream preso em Opening/Buffering por mais que isso e tratado como queda.
-constexpr auto kStallLimit = std::chrono::seconds(25);
+// Espera antes de tentar de novo: 2, 4, 8, 16 s.
+std::chrono::seconds retryDelay(int failures) {
+    return std::chrono::seconds(1 << std::clamp(failures, 1, 4));
+}
 
 bool isDead(VlcPlayer::State s) {
     return s == VlcPlayer::State::Error || s == VlcPlayer::State::Ended ||
            s == VlcPlayer::State::Stopped;
 }
 
+// Servidor de uma URL https, sem usuario nem porta, ou "".
+std::string httpsHost(const std::string& url) {
+    if (url.rfind("https://", 0) != 0) return {};
+    std::string host = url.substr(8, url.find_first_of("/?#", 8) - 8);
+    if (const size_t at = host.rfind('@'); at != std::string::npos) host.erase(0, at + 1);
+    if (const size_t port = host.rfind(':'); port != std::string::npos && host.back() != ']') host.erase(port);
+    return host;
+}
+
+// So HLS/DASH tem variantes; reabrir um .ts com outro teto nao muda nada.
+bool isAdaptive(const std::string& url) {
+    return url.find(".m3u8") != std::string::npos || url.find(".mpd") != std::string::npos;
+}
+
+// Engasgos: o nivel sobe 1 s por segundo parado e desce 0,1 s por segundo tocando.
+// Paradas de ~1 s a cada 10 s (troca de comercial em rede boa) nao acumulam.
+constexpr double kStallLimitLevel = 5.0;
+constexpr double kStallDrain      = 0.1;
+constexpr auto kMaxRaiseWait = std::chrono::minutes(40);
+constexpr int  kNetSteps[] = {1080, 720, 480, 360};
+
+int lowerOf(int a, int b) { return a == 0 ? b : b == 0 ? a : std::min(a, b); }   // 0 = sem teto
+
+// Ao abrir algo que nao e HLS o VLC testa se e DASH, pelo libxml, e duas aberturas
+// dessas ao mesmo tempo corrompem o heap (ver demuxFor em ThumbnailService.cpp).
+constexpr auto kXmlProbeWindow = std::chrono::seconds(2);
+bool probesXml(const std::string& url) { return url.find(".m3u8") == std::string::npos; }
+
+// Bitrate que acompanha cada teto de altura. Em 32 canais reais, apertar mais quase nao
+// poupava rede e derrubava alguns para 100p.
+int kbpsFor(int height) {
+    return height == 0 ? 0 : height <= 360 ? 1000 : height <= 480 ? 1500 : height <= 720 ? 3000 : 6000;
+}
+
 } // namespace
 
 MultiPlayer::MultiPlayer(void* parentHwnd) : m_parent(parentHwnd) {}
 
-MultiPlayer::~MultiPlayer() { closeAll(); }
+MultiPlayer::~MultiPlayer() {
+    closeAll();
+    std::vector<VlcPlayer*> pending;
+    for (auto& p : m_closing) pending.push_back(p.get());
+    if (VlcPlayer::waitClosed(pending, 1000)) return;
+    // Um stop preso na rede: o worker segue sozinho e morre com o processo. O
+    // objeto fica para tras de proposito, porque o destrutor esperaria de novo.
+    for (auto& p : m_closing)
+        if (!p->closed()) p.release();
+}
 
 MultiPlayer::Entry* MultiPlayer::find(const std::string& id) {
     for (auto& e : m_players)
@@ -44,60 +91,41 @@ const MultiPlayer::Entry* MultiPlayer::find(const std::string& id) const {
 }
 
 bool MultiPlayer::open(const models::Channel& channel) {
-    if (find(channel.id)) {
-        // Mesmo canal ja aberto: so passa a ser o selecionado.
+    if (Entry* e = find(channel.id)) {
         m_selected = channel.id;
+        if (e->offline) reload(channel.id);
         return true;
     }
 
     auto entry = std::make_unique<Entry>();
     entry->channel = channel;
-    entry->volume  = 80;
-    entry->options.title      = channel.name;
-    entry->options.userAgent  = channel.userAgent;   // #EXTVLCOPT:http-user-agent
-    entry->options.httpReferrer = channel.referrer;  // #EXTVLCOPT:http-referrer
-    entry->options.volume     = entry->volume;
-    entry->options.lowLatency = true;
-    entry->options.maxHeight  = 0;   // ajustado logo abaixo, conforme layout e contagem
+    entry->options.title        = channel.name;
+    entry->options.userAgent    = channel.userAgent;   // #EXTVLCOPT:http-user-agent
+    entry->options.httpReferrer = channel.referrer;    // #EXTVLCOPT:http-referrer
     entry->player = std::make_unique<VlcPlayer>();
-
-    if (!entry->player->attach(m_parent)) {
-        m_lastError = entry->player->lastError().empty()
-                          ? std::string("nao foi possivel iniciar o player")
-                          : entry->player->lastError();
-        LOG_E("MultiPlayer::open: " + m_lastError);
-        return false;
-    }
-
-    // Qualidade inicial: o novo canal vira o selecionado e a contagem ja inclui ele.
-    entry->options.maxHeight = (m_layout == Layout::Tabs || m_players.size() + 1 <= 1) ? 0 : 480;
-
-    // Falha de rede aqui nao e erro fatal: o tile fica aberto e a reconexao
-    // tenta de novo em tick().
-    if (!entry->player->play(channel.url, entry->options)) {
-        entry->error = entry->player->lastError();
-        m_players.push_back(std::move(entry));
-        scheduleRetry(*m_players.back(), "falha ao abrir");
-    } else {
-        m_players.push_back(std::move(entry));
-    }
-
+    // So entra na fila; tick() cria a janela e inicia. Assim abrir N de uma vez
+    // nao custa N janelas no mesmo quadro, e a qualidade do primeiro ja
+    // considera os N.
+    m_players.push_back(std::move(entry));
     m_selected = channel.id;
-    layoutCells();
-    LOG_I("MultiPlayer: opened " + channel.name);
     return true;
+}
+
+void MultiPlayer::retire(std::unique_ptr<Entry> e) {
+    e->player->beginClose();
+    m_closing.push_back(std::move(e->player));
+}
+
+void MultiPlayer::reapClosed() {
+    std::erase_if(m_closing, [](const std::unique_ptr<VlcPlayer>& p) { return p->closed(); });
 }
 
 void MultiPlayer::close(const std::string& channelId) {
     auto it = std::find_if(m_players.begin(), m_players.end(),
                            [&](const std::unique_ptr<Entry>& e) { return e->channel.id == channelId; });
     if (it == m_players.end()) return;
-
-    // Destruir o VlcPlayer para o decoder (bloqueante, por isso quem chama
-    // deve estar fora de hot paths da UI quando possivel).
-    (*it)->player->stop();
+    retire(std::move(*it));
     m_players.erase(it);
-
     if (m_selected == channelId)
         m_selected = m_players.empty() ? std::string() : m_players.front()->channel.id;
     layoutCells();
@@ -105,7 +133,13 @@ void MultiPlayer::close(const std::string& channelId) {
 
 void MultiPlayer::closeAll() {
     m_selected.clear();
-    m_players.clear();   // ~VlcPlayer para e libera cada player
+    for (auto& e : m_players) retire(std::move(e));
+    m_players.clear();
+}
+
+int MultiPlayer::activeStreams() const {
+    return static_cast<int>(std::count_if(m_players.begin(), m_players.end(),
+                                          [](const auto& e) { return !e->offline; }));
 }
 
 bool MultiPlayer::isOpen(const std::string& channelId) const {
@@ -187,16 +221,18 @@ bool MultiPlayer::handleWheel(int x, int y, int wheelDelta, int step) {
 bool MultiPlayer::reload(const std::string& channelId) {
     Entry* e = find(channelId);
     if (!e) return false;
-    e->retryPending = false;
-    e->reconnects   = 0;
-    e->stalledSince = {};
+    e->player->stop();
+    e->player->log("MultiPlayer: reload " + e->channel.name);
+    e->opening = e->retryPending = e->offline = false;
+    e->failures = 0;
+    e->playingSince = e->stalledSince = {};
+    e->netCap = 0;
+    e->netChanged = false;
+    e->lastRaise = {};
+    e->raiseWait = std::chrono::minutes(5);
+    e->singleQuality = false;
     e->error.clear();
-    if (!e->player->play(e->channel.url, e->options)) {
-        e->error = e->player->lastError();
-        scheduleRetry(*e, "falha ao reiniciar");
-        return false;
-    }
-    LOG_I("MultiPlayer: reload " + e->channel.name);
+    e->queued = true;
     return true;
 }
 
@@ -240,97 +276,307 @@ void MultiPlayer::layoutCells() {
     }
 }
 
-void MultiPlayer::scheduleRetry(Entry& e, const char* reason) {
-    if (e.retryPending) return;
-    e.retryPending = true;
-    e.retryAt = Clock::now() + retryDelay(e.reconnects);
-    e.error = std::string(reason) + " - nova tentativa em " +
-              std::to_string(retryDelay(e.reconnects).count()) + " s";
-    LOG_W("MultiPlayer: " + e.channel.name + ": " + e.error);
+void MultiPlayer::setLayout(Layout layout) {
+    if (layout == m_layout) return;
+    m_layout = layout;
+    for (auto& e : m_players) e->wantHeight = -1;   // os prazos de qualidade recomecam
 }
 
-void MultiPlayer::reconnect(Entry& e) {
-    e.retryPending = false;
-    e.stalledSince = {};
-    ++e.reconnects;
-    if (!e.player->play(e.channel.url, e.options)) {
-        e.error = e.player->lastError();
-        scheduleRetry(e, "falha ao reconectar");
+int MultiPlayer::targetHeight(const Entry& e) const {
+    const std::size_t n = m_players.size();
+    if (n <= 1 || (m_layout == Layout::Tabs && e.channel.id == m_selected)) return e.netCap;
+    // Nao depende de quantos canais ha: mudar o teto reconecta, e o usuario ve uma travada.
+    const int grid = m_gridQuality == GridQuality::Low ? 360 : m_gridQuality == GridQuality::Medium ? 480 : 720;
+    return lowerOf(grid, e.netCap);
+}
+
+void MultiPlayer::setGridQuality(GridQuality quality) {
+    if (quality == m_gridQuality) return;
+    m_gridQuality = quality;
+    for (auto& e : m_players)
+        if (isAdaptive(e->channel.url) && targetHeight(*e) != e->options.maxHeight) e->applySetting = true;
+}
+
+void MultiPlayer::setDecoder(Decoder decoder) {
+    if (decoder == m_decoder) return;
+    m_decoder = decoder;
+    for (auto& e : m_players) e->applySetting = true;
+}
+
+void MultiPlayer::start(Entry& e) {
+    const int before    = e.options.maxHeight;
+    e.options.maxHeight = targetHeight(e);
+    e.options.maxKbps   = kbpsFor(e.options.maxHeight);
+    e.options.hwDecode  = m_decoder == Decoder::Gpu;
+    // Na grade, com a placa decodificando, mais threads so esperam umas pelas outras.
+    e.options.decodeThreads = e.options.hwDecode && e.options.maxHeight > 0 && !e.autoThreads ? 1 : 0;
+    e.cpuSince          = {};
+    e.applySetting      = false;
+    e.loweredFrom       = e.options.maxHeight && (before == 0 || e.options.maxHeight < before)
+                              ? e.player->videoHeight() : 0;
+    e.options.volume    = e.volume;
+    e.raisedByTabs      = m_layout == Layout::Tabs && m_players.size() > 1 && e.channel.id == m_selected;
+    e.netChanged        = false;
+    e.netSeen           = {};
+    e.stallLevel        = 0;
+    e.wantHeight        = -1;
+    e.queued            = false;
+    e.opening           = true;
+    e.startedAt         = Clock::now();
+    e.playingSince = e.stalledSince = {};
+    e.options.avoidFalseStart = !m_defaultTlsHosts.count(httpsHost(e.channel.url));
+    e.refusalsAtStart = VlcPlayer::tlsRefusalCount();
+    if (!e.player->attach(m_parent)) {
+        m_lastError = i18n::msg("player.window_failed");
+        fail(e, {"player.retry.window", "nao foi possivel criar a janela de video"}, e.startedAt);
         return;
     }
-    LOG_I("MultiPlayer: reconnecting " + e.channel.name + " (try " +
-          std::to_string(e.reconnects) + ")");
+    e.player->play(e.channel.url, e.options);
 }
 
-int MultiPlayer::desiredMaxHeight(const Entry& e) const {
-    constexpr int kLowQualityHeight = 480;
-    if (m_layout == Layout::Tabs)
-        return e.channel.id == m_selected ? 0 : kLowQualityHeight;
-    return m_players.size() > 1 ? kLowQualityHeight : 0;
+void MultiPlayer::fail(Entry& e, const Reason& reason, TimePoint now) {
+    // Falhou tambem com a negociacao padrao: o problema era outro.
+    if (!e.options.avoidFalseStart && now - e.startedAt < kTlsRetryWindow) m_defaultTlsHosts.erase(httpsHost(e.channel.url));
+    e.player->stop();   // solta rede e decoder ja, e nao so na proxima tentativa
+    e.opening      = false;
+    e.playingSince = e.stalledSince = {};
+    ++e.failures;
+    if (e.player->initFailed()) m_lastError = e.player->lastError();
+    if (e.failures >= kMaxFailures) {
+        e.offline = true;
+        e.error   = i18n::msg("player.offline");
+    } else {
+        e.retryPending = true;
+        e.retryAt      = now + retryDelay(e.failures);
+        e.error = i18n::msg(reason.key, retryDelay(e.failures).count());
+    }
+    e.player->log("MultiPlayer: " + e.channel.name + ": " + reason.log +
+                  (e.offline ? " -> fora do ar"
+                             : " -> nova tentativa em " + std::to_string(retryDelay(e.failures).count()) + " s"));
+}
+
+// Servidor TLS 1.2 que so aceita ECDHE recusa o contorno de VlcPlayer::kNoFalseStart.
+// Reabre na hora com o padrao do VLC, sem contar como falha, e lembra do servidor. So
+// quando o VLC registrou uma recusa de TLS: canal morto nao ganha tentativa extra.
+bool MultiPlayer::retryWithDefaultTls(Entry& e, TimePoint now) {
+    if (!e.options.avoidFalseStart || !isDead(e.player->state()) ||
+        e.refusalsAtStart == VlcPlayer::tlsRefusalCount() || now - e.startedAt > kTlsRetryWindow) return false;
+    const std::string host = httpsHost(e.channel.url);
+    if (host.empty()) return false;
+    bool refused = false;
+    for (const VlcPlayer::TlsRefusal& r : VlcPlayer::tlsRefusalsSince(e.refusalsAtStart)) {
+        // Os segmentos podem estar em outro servidor, pedidos por outra thread: a playlist abre
+        // e o canal cai logo depois.
+        refused |= r.origin == host || r.host == host || !e.opening;
+    }
+    if (!refused) return false;
+    m_defaultTlsHosts.insert(host);
+    e.player->log("MultiPlayer: " + e.channel.name + ": " + host + " recusou o TLS; usa a negociacao padrao");
+    start(e);
+    return true;
+}
+
+void MultiPlayer::updateHealth(Entry& e, TimePoint now) {
+    if (e.queued || e.offline) return;
+    if (e.retryPending) {
+        if (now >= e.retryAt) { e.retryPending = false; e.queued = true; }
+        return;
+    }
+    const VlcPlayer::State st = e.player->state();
+    if (retryWithDefaultTls(e, now)) return;
+    if (isDead(st)) { fail(e, {"player.retry.dropped", "stream caiu"}, now); return; }
+
+    if (st == VlcPlayer::State::Playing) {
+        e.opening = false;
+        e.error.clear();
+        e.stalledSince = {};
+        if (e.playingSince == TimePoint{}) e.playingSince = now;
+        else if (now - e.playingSince >= kStable) e.failures = 0;
+    } else if (st == VlcPlayer::State::Opening || st == VlcPlayer::State::Buffering) {
+        if (e.opening) {
+            if (now - e.startedAt > kOpenLimit) fail(e, {"player.retry.no_answer", "nao respondeu"}, now);
+        } else if (e.stalledSince == TimePoint{}) {
+            e.stalledSince = now;
+        } else if (now - e.stalledSince > kStallLimit) {
+            lowerForNetwork(e, now);
+            fail(e, {"player.retry.stalled", "stream travado"}, now);
+        }
+    } else {
+        e.stalledSince = {};
+    }
+}
+
+void MultiPlayer::lowerForNetwork(Entry& e, TimePoint now) {
+    if (!isAdaptive(e.channel.url) || e.singleQuality) return;
+    // Parte do que esta na tela: com teto 1080 num canal de 720, cortar para 720 nao mudaria nada.
+    const int current = lowerOf(e.options.maxHeight, e.player->videoHeight());
+    int next = 0;
+    for (int step : kNetSteps)
+        if (current == 0 || step < current) { next = step; break; }
+    e.lastTrouble = now;
+    if (next == 0) return;   // ja esta no menor degrau
+    // Subiu ha pouco e engasgou: a rede nao mudou, entao espera o dobro na proxima.
+    if (e.lastRaise != TimePoint{} && now - e.lastRaise < std::chrono::minutes(3))
+        e.raiseWait = std::min<std::chrono::minutes>(e.raiseWait * 2, kMaxRaiseWait);
+    e.netCap     = next;
+    e.netChanged = true;
+    e.player->log("MultiPlayer: " + e.channel.name + ": rede lenta, teto " + std::to_string(next));
+}
+
+void MultiPlayer::updateNetwork(Entry& e, TimePoint now) {
+    if (e.playingSince == TimePoint{} || e.netChanged || !isAdaptive(e.channel.url)) return;
+    const double dt = e.netSeen == TimePoint{} ? 0.0 : std::chrono::duration<double>(now - e.netSeen).count();
+    e.netSeen = now;
+    const bool buffering = e.player->state() == VlcPlayer::State::Buffering;
+    e.stallLevel = std::max(0.0, e.stallLevel + (buffering ? dt : -kStallDrain * dt));
+    if (e.stallLevel >= kStallLimitLevel) {
+        e.stallLevel = 0;
+        lowerForNetwork(e, now);
+        return;
+    }
+
+    // Muito tempo sem problema: tenta um degrau acima, so em quem esta a vista.
+    const bool inView = m_layout == Layout::Grid || e.channel.id == m_selected;
+    if (e.netCap == 0 || !inView || now - std::max(e.lastTrouble, e.lastRaise) < e.raiseWait) return;
+    int up = 0;
+    for (int step : kNetSteps)
+        if (step > e.netCap) up = step;   // o ultimo que serve e o degrau logo acima
+    const int before = targetHeight(e);
+    e.netCap     = up;
+    e.lastRaise  = now;
+    e.netChanged = targetHeight(e) != before;
+    if (e.netChanged) e.player->log("MultiPlayer: " + e.channel.name + ": rede estavel, tenta teto " + std::to_string(up));
+}
+
+void MultiPlayer::startQueued() {
+    // Um stop ainda em andamento tambem ocupa vaga: e trabalho do mesmo tipo.
+    int opening = 0;
+    bool xmlBusy = false;
+    for (auto& e : m_players) {
+        if (!e->opening && !e->player->busy()) continue;
+        ++opening;
+        // O teste acontece logo apos a conexao: um servidor lento nao segura os demais.
+        xmlBusy |= probesXml(e->channel.url) && Clock::now() - e->startedAt < kXmlProbeWindow;
+    }
+
+    if (opening >= kMaxOpening) return;
+
+    // Um inicio por quadro (criar a janela custa ~2 ms). Selecionado primeiro,
+    // depois quem falhou menos: canal morto nao atrasa os bons.
+    Entry* next = nullptr;
+    for (auto& up : m_players) {
+        Entry& e = *up;
+        if (!e.queued || e.player->busy() || (xmlBusy && probesXml(e.channel.url))) continue;
+        if (e.channel.id == m_selected && e.failures == 0) { next = &e; break; }
+        if (!next || e.failures < next->failures) next = &e;
+    }
+    if (next) start(*next);
+}
+
+// A placa recusou o formato e a CPU ficou com uma thread so: pouco para imagem grande.
+bool MultiPlayer::needsMoreThreads(Entry& e, TimePoint now) {
+    const bool inView = m_layout == Layout::Grid || e.channel.id == m_selected;   // escondido nao decodifica
+    if (!inView || e.options.decodeThreads != 1 || e.opening || !e.player->hasVideo() || e.player->gpuDecoding() ||
+        e.player->videoHeight() <= 480) {
+        e.cpuSince = {};
+        return false;
+    }
+    if (e.cpuSince == TimePoint{}) e.cpuSince = now;
+    return now - e.cpuSince > std::chrono::seconds(6);   // a placa as vezes so assume ~2 s depois da imagem
+}
+
+// Reabre um player por vez quando a qualidade atual esta longe da ideal ha algum
+// tempo. As opcoes sao da midia, entao mudar o teto significa reconectar: so
+// compensa quando a diferenca e grande ou o usuario pediu para ver aquele canal.
+void MultiPlayer::updateQuality(TimePoint now) {
+    bool allowed = now - m_lastReopen > std::chrono::seconds(3);
+    int busy = 0;
+    for (auto& e : m_players) {
+        if (e->queued || e->opening || e->player->busy()) allowed = false;
+        if (e->opening || e->player->busy()) ++busy;
+    }
+
+    for (auto& up : m_players) {
+        Entry& e = *up;
+        if (e.loweredFrom > 0 && e.player->hasVideo() && e.player->videoHeight() > 0) {
+            // Baixou o teto e veio a mesma altura, acima dele: so ha uma qualidade.
+            e.singleQuality = e.player->videoHeight() == e.loweredFrom && e.loweredFrom > e.options.maxHeight;
+            e.loweredFrom = 0;
+        }
+        if (needsMoreThreads(e, now) && busy < 2 && !e.player->busy()) {
+            e.autoThreads = true;   // uma vez so: vale enquanto o canal estiver aberto
+            e.player->log("MultiPlayer: " + e.channel.name + ": a placa nao aceitou o video; CPU com threads automaticas");
+            start(e);
+            m_lastReopen = now;
+            ++busy;
+            allowed = false;
+            continue;
+        }
+        const int have = e.options.maxHeight;
+        const int want = targetHeight(e);
+        if (e.applySetting && busy < 2) {
+            const bool sameDecoder = e.options.hwDecode == (m_decoder == Decoder::Gpu);
+            if (e.queued || e.offline || e.retryPending || (sameDecoder && (e.singleQuality || want == have))) {
+                e.applySetting = false;   // o proximo inicio ja usa a opcao nova, ou nada mudaria
+            } else if (!e.opening && !e.player->busy()) {
+                start(e);
+                m_lastReopen = now;
+                ++busy;
+                allowed = false;
+                continue;
+            }
+        }
+        if (e.netChanged && allowed) {
+            start(e);
+            m_lastReopen = now;
+            allowed = false;
+            continue;
+        }
+        if (want == have || e.playingSince == TimePoint{} || !e.player->hasVideo() ||
+            e.singleQuality || !isAdaptive(e.channel.url)) {
+            e.wantHeight = -1;
+            continue;
+        }
+        if (e.wantHeight != want) { e.wantHeight = want; e.wantSince = now; }
+
+        std::chrono::milliseconds wait;
+        if (want == 0 || (have != 0 && want > have)) wait = std::chrono::milliseconds(1500);
+        else if (m_layout == Layout::Tabs)           wait = std::chrono::seconds(20);
+        else if (e.raisedByTabs)                     wait = std::chrono::seconds(5);
+        else                                         wait = std::chrono::seconds(8);
+
+        if (!allowed || now - e.wantSince < wait) continue;
+        e.player->log("MultiPlayer: " + e.channel.name + ": qualidade " + std::to_string(have) +
+                      " -> " + std::to_string(want));
+        start(e);
+        m_lastReopen = now;
+        allowed = false;
+    }
 }
 
 void MultiPlayer::tick() {
+    reapClosed();
     layoutCells();
     const auto now = Clock::now();
 
     for (auto& up : m_players) {
+        updateHealth(*up, now);
+        updateNetwork(*up, now);
+    }
+    startQueued();
+    updateQuality(now);
+
+    for (auto& up : m_players) {
         Entry& e = *up;
-        const VlcPlayer::State st = e.player->state();
+        const bool isSelected = e.channel.id == m_selected;
+        const bool inView     = m_layout == Layout::Grid || isSelected;
 
-        // --- saude da conexao ------------------------------------------------
-        if (st == VlcPlayer::State::Playing) {
-            e.reconnects   = 0;
-            e.error.clear();
-            e.stalledSince = {};
-        }
-
-        if (st == VlcPlayer::State::Opening || st == VlcPlayer::State::Buffering) {
-            if (e.stalledSince == std::chrono::steady_clock::time_point{})
-                e.stalledSince = now;
-            else if (now - e.stalledSince > kStallLimit && !e.retryPending)
-                scheduleRetry(e, "stream travado");
-        } else {
-            e.stalledSince = {};
-        }
-
-        if (isDead(st) && !e.retryPending)
-            scheduleRetry(e, "stream caiu");
-
-        if (e.retryPending && now >= e.retryAt)
-            reconnect(e);
-
-        // --- audio: so o selecionado ------------------------------------------
-        // setAudioEnabled e idempotente e e barato; repetir por quadro cobre o
-        // caso em que a faixa de audio ainda nao existe no primeiro quadro.
-        const bool isSelected = (e.channel.id == m_selected);
-        // Mudo por libVLC: quem nao e o selecionado (ou esta mutado) fica sem som,
-        // mas a faixa continua tocando. Reaplicado a cada quadro, cobre faixa que aparece depois.
-        e.player->setAudioEnabled(isSelected && !e.muted);
-
-        // Qualidade: Grade com mais de um canal = baixa (480p); canal sozinho
-        // ou selecionado em Abas = melhor qualidade. Reabre so este player.
-        const int want = desiredMaxHeight(e);
-        if (e.options.maxHeight != want) {
-            e.options.maxHeight = want;
-            e.options.volume    = e.volume;
-            e.stalledSince      = {};
-            e.player->play(e.channel.url, e.options);
-        }
-
-        // --- video: grade mostra tudo; abas so decodifica o selecionado --------
-        const bool inView = (m_layout == Layout::Grid) || isSelected;
+        e.player->setAudioEnabled(isSelected && !e.muted);   // so o selecionado tem som
         e.player->setVideoEnabled(inView);
 
-        // --- superficie: so aparece quando ha video de fato ---------------------
-        // Radio (sem faixa de video) mostra o overlay de nome/logo da UI, que
-        // ficaria escondido atras de uma janela filha.
+        // Sem video (radio, conectando, erro) a janela some e a UI desenha a celula.
         e.player->setBounds(e.x, e.y, e.w, e.h);
         e.player->setVisible(m_visible && inView && e.player->hasVideo());
-
-        // --- volume ------------------------------------------------------------
-        // O volume do libVLC no Windows e do processo: so o selecionado aplica o
-        // seu volume. Se todos aplicassem, os players brigariam pelo mesmo valor.
-        if (isSelected) e.player->syncAudio();
     }
 }
 
@@ -344,15 +590,19 @@ std::vector<MultiPlayer::Status> MultiPlayer::status() const {
         s.name       = e.channel.name;
         s.logo       = e.channel.logo;
         s.type       = e.channel.type;
-        s.state      = e.player->state();
+        s.state      = e.offline ? VlcPlayer::State::Error : e.player->state();
         s.hasVideo   = e.player->hasVideo();
         s.playing    = e.player->playing();
         s.audioTracks = e.player->audioTrackCount();
         s.audioMuted  = e.player->audioDisabled();
         s.maxHeight   = e.options.maxHeight;
+        s.gpu         = e.player->gpuDecoding();
         s.selected   = (e.channel.id == m_selected);
         s.volume     = e.volume;
-        s.reconnects = e.reconnects;
+        s.reconnects = e.offline || s.state == VlcPlayer::State::Playing ? 0 : e.failures;
+        s.queued     = e.queued;
+        s.offline    = e.offline;
+        s.videoHeight = e.player->videoHeight();
         s.error      = e.error;
         s.x = e.x; s.y = e.y; s.width = e.w; s.height = e.h;
         out.push_back(std::move(s));

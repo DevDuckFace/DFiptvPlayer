@@ -1,6 +1,6 @@
 #pragma once
-// CAMADA: UI. Painel de playlists: lista as salvas, adiciona (URL ou arquivo),
-// renomeia, recarrega, remove e escolhe a playlist ativa para navegar.
+// CAMADA: UI. Tela "Playlists": um card por lista, com Abrir em destaque e as
+// outras ações (checar, atualizar, renomear, remover) num menu.
 
 #include "ui/AppState.h"
 
@@ -9,30 +9,31 @@ namespace dfiptv::ui {
 class PlaylistPanel {
 public:
     explicit PlaylistPanel(ViewContext& ctx) : m_ctx(ctx) {}
-    // Lista de playlists. Devolve o id de uma playlist pedida para abrir (ou vazio).
+    // Desenha a tela. Devolve o id da playlist pedida para abrir (ou vazio).
     std::string draw();
-
-    // Adiciona uma playlist (mesmo caminho do diálogo). Retorna o id ou "".
-    std::string addFromSource(const std::string& src, const std::string& name, models::ChannelType type);
+    // Baixa e adiciona uma playlist (diálogo e --add-playlist). `open`: abre a lista no fim.
+    void startAdd(const std::string& src, const std::string& name, models::ChannelType type, bool open);
+    void requestAdd() { m_formError.clear(); m_wantAdd = true; }
 
 private:
-    void drawForm();
-    void drawItem(const models::Playlist& pl);
-    void drawRemoveModal();
-    void addPlaylist();
+    void drawCard(const models::Playlist& pl, float width, float height);
+    void drawAddDialog();
+    void drawRenameDialog();
+    void drawRemoveDialog();
     void removePlaylist(const std::string& id);
 
     ViewContext& m_ctx;
-    bool         m_adding = false;
+    std::string  m_openRequest;
+    std::string  m_targetId;            // playlist do diálogo de renomear/remover
+    std::string  m_formError;
     char         m_source[1024] = {};
     char         m_name[128] = {};
-    std::string  m_formError;
-    std::string  m_renamingId;
     char         m_renameBuf[128] = {};
-    std::string  m_removeId;
-    bool         m_openRemove = false;
-    std::string  m_openRequest;
-    int          m_formType = 0;          // 0 TV, 1 Rádio
+    std::string  m_addedOpen;           // recém-adicionada, para abrir no próximo quadro
+    int          m_addToken = 0;        // muda ao cancelar: descarta o download em andamento
+    bool         m_adding = false, m_closeAdd = false;
+    int          m_formType = 0;        // 0 TV, 1 Rádio
+    bool         m_wantAdd = false, m_wantRename = false, m_wantRemove = false;
 };
 
 } // namespace dfiptv::ui

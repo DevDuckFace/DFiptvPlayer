@@ -3,13 +3,12 @@
 // (fila + captura ao vivo em %TEMP%\DFiptvPlayer\thumbs). A UI só chama
 // request() para os cards visíveis e lê o estado a cada quadro; nada bloqueia.
 
-#include "core/Util.h"
 #include "models/Channel.h"
 #include "player/ThumbnailService.h"
+#include "ui/TextureCache.h"
 
-#include <filesystem>
 #include <string>
-#include <system_error>
+#include <unordered_map>
 #include <vector>
 
 namespace dfiptv::ui {
@@ -23,6 +22,7 @@ struct ThumbInfo {
 
 class Thumbnails {
 public:
+
     static Thumbnails& get() {
         static Thumbnails instance;
         return instance;
@@ -40,6 +40,7 @@ public:
                 break;
             case S::Done: {
                 const std::string p = m_svc.path(channel.id);
+                if (!p.empty()) reloadIfChanged(channel.id, p);
                 if (!p.empty()) { info.state = ThumbState::Ready; info.path = p; }
                 else            { info.state = ThumbState::Pending; }
                 break;
@@ -53,24 +54,35 @@ public:
     // Cancela a captura de um canal (card que saiu da tela).
     void cancel(const std::string& channelId) { m_svc.cancel(channelId); }
 
-    // "Atualizar miniaturas": apaga e recaptura os canais informados.
+    // "Atualizar miniaturas": recaptura; a imagem antiga fica até a nova chegar.
     void refresh(const std::vector<models::Channel>& channels) { m_svc.refresh(channels); }
+    // Ao entrar no Player: solta a rede para os vídeos.
+    void cancelAll() { m_svc.cancelAll(); }
 
     // Config: cancela a fila e apaga os jpg do cache.
-    void clearCache() {
-        m_svc.cancelAll();
-        std::error_code ec;
-        for (const auto& entry : std::filesystem::directory_iterator(util::widen(m_svc.dir()), ec)) {
-            if (entry.path().extension() == L".jpg") std::filesystem::remove(entry.path(), ec);
-        }
-    }
+    void clearCache() { m_svc.clearCache(); }
 
-    // Config: limite de capturas simultâneas (1..4).
+    // Config: limite de capturas simultâneas.
+    // 0 = automático (o serviço decide); senão, 1..32.
     void setMaxConcurrent(int n) { m_svc.setConcurrency(n); }
+    int  concurrency() const { return m_svc.concurrency(); }
+    // Quantos canais estão tocando: no automático, as capturas cedem a vez.
+    void setPlaybackLoad(int streams) { m_svc.setPlaybackLoad(streams); }
 
 private:
     Thumbnails() = default;
+
+    // O jpg novo tem o mesmo caminho do antigo: só a versão mostra que mudou.
+    void reloadIfChanged(const std::string& id, const std::string& path) {
+        const unsigned version = m_svc.version(id);
+        const auto [it, added] = m_versions.try_emplace(id, version);
+        if (added || it->second == version) return;
+        it->second = version;
+        TextureCache::get().invalidate(path);
+    }
+
     player::ThumbnailService m_svc;
+    std::unordered_map<std::string, unsigned> m_versions;
 };
 
 } // namespace dfiptv::ui

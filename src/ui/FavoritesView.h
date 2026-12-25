@@ -1,6 +1,5 @@
 #pragma once
-// CAMADA: UI. Seção Favoritos: grade de cards dos canais marcados
-// (storage::FavoritesStore), com abrir, multi-seleção e remover.
+// CAMADA: UI. Tela Favoritos: os canais salvos na mesma grade de cards da playlist.
 
 #include "ui/AppState.h"
 
@@ -12,13 +11,14 @@ namespace dfiptv::ui {
 class FavoritesView {
 public:
     explicit FavoritesView(ViewContext& ctx) : m_ctx(ctx) {}
-    // `wantPlayer` vira true se um canal foi aberto com o player vazio.
-    void draw(bool& wantPlayer);
+    void draw(bool& goPlaylists);   // `goPlaylists`: pediu para ver as playlists
 
 private:
+    // Canal da playlist carregada ou, se ela não estiver, a cópia salva.
     const models::Channel* resolve(const std::string& id) const;
 
     ViewContext& m_ctx;
+    char         m_search[128] = {};
     std::vector<std::string> m_selected;
 };
 

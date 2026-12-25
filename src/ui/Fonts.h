@@ -36,4 +36,10 @@ FontSet loadFonts(float scale, const ChatFontSpec& chat = {});
 
 const FontSet& fonts();
 
+// Garante que as letras de um campo de texto existam no atlas (o ImGui desenha o
+// campo sozinho). Se faltar alguma, o App refaz as fontes antes do próximo quadro.
+void requireGlyphs(const char* text);
+void requestFontReload();      // o idioma mudou
+bool fontsNeedReload();
+
 } // namespace dfiptv::ui

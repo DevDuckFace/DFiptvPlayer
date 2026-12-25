@@ -39,12 +39,17 @@ private:
     void drawFrame();
     void drawTitleBar();
     void drainTasks();
+    void applyPendingScale();
+    void reloadFonts();
 
     GLFWwindow*          m_window = nullptr;
     WindowChrome         m_chrome;
     ui::FontSet          m_fonts;
     ui::MainView*        m_mainView = nullptr;
     bool                 m_running  = false;
+    float                m_scale = 1.0f;          // escala do Windows (1.25 = 125%)
+    float                m_pendingScale = 0.0f;   // > 0: aplicar no próximo quadro
+    bool                 m_scaleForced = false;
 
     std::mutex                        m_taskMutex;
     std::vector<std::function<void()>> m_tasks;

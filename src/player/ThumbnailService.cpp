@@ -1,27 +1,34 @@
-﻿#include "player/ThumbnailService.h"
+#include "player/ThumbnailService.h"
+#include "player/VlcPlayer.h"
+#include "core/Http.h"
 #include "core/Log.h"
-
-#include <vlc/vlc.h>
+#include "core/Util.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <objbase.h>
 #include <propidl.h>
 #include <wincodec.h>
 
+#include <vlc/vlc.h>
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
-#include <functional>
 #include <map>
 #include <mutex>
 #include <system_error>
 #include <thread>
+
+#pragma comment(lib, "bcrypt")
 
 namespace dfiptv::player {
 
@@ -30,11 +37,31 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr int kPoolThreads = 32;         // workers criados; o limite ativo e configuravel (1..32)
-constexpr auto kPoll         = std::chrono::milliseconds(50);
-constexpr auto kNoVideoAfter = std::chrono::seconds(2);      // tocando sem faixa de video => radio
-constexpr auto kFailCooldown = std::chrono::minutes(10);     // canal que falhou nao volta a entrar na fila
-constexpr auto kSettle       = std::chrono::milliseconds(5000);   // so aceita quadro preto no prazo final // fallback: aceita quadro preto apos isso
+constexpr int  kMaxCaptures   = 32;
+constexpr int  kMaxProbes     = 32;
+constexpr auto kPoll          = std::chrono::milliseconds(30);
+constexpr auto kFailCooldown  = std::chrono::minutes(10);         // canal morto: nao insiste antes disso
+constexpr auto kDarkFrameWait = std::chrono::milliseconds(2000);  // so vem quadro escuro: aceita apos isso
+constexpr auto kMaxAge        = std::chrono::hours(24);           // imagem mais velha nao e mostrada
+constexpr size_t kMediaBytes   = 1024 * 1024;                     // basta para o primeiro quadro-chave
+constexpr int  kMediaTimeoutMs = 6000;
+constexpr size_t kMaxReady     = 32;                              // trechos baixados esperando captura
+constexpr int  kMaxSlowProbes  = 4;
+constexpr int  kSlowProbeTimeoutMs = 10000;                       // segunda chance de quem estourou o tempo
+constexpr int  kProbeTimeoutMs = 2500;                            // sondagem inteira, com redirecionamentos
+
+// A sondagem se apresenta como o VLC em uso: ha servidor que so atende players.
+const std::string& vlcUserAgent() {
+    static const std::string agent = [] {
+        const std::string full = libvlc_get_version();               // "3.0.21 Vetinari"
+        const std::string number = full.substr(0, full.find(' '));
+        return "VLC/" + number + " LibVLC/" + number;
+    }();
+    return agent;
+}
+
+
+using FileTime = fs::file_time_type;
 
 std::string toUtf8(const fs::path& p) {
     auto u = p.u8string();
@@ -67,38 +94,294 @@ enum class Outcome { Done, NoVideo, Failed };
 struct ThumbnailService::Impl {
     struct Record {
         models::Channel channel;
+        std::string     playUrl;                  // o que o VLC abre quando `media` e nulo
+        std::shared_ptr<const std::string> media; // trecho do stream ja baixado, para so decodificar
         State           state = State::Pending;
-        uint64_t        gen   = 0;   // muda em cancel/refresh: jobs com gen antigo sao descartados
+        Priority        priority = Priority::High;
+        bool            probed = false;           // ja passou pela sondagem
+        bool            slow = false;             // estourou o tempo uma vez: segunda chance, com calma
+        uint64_t        gen   = 0;                // identifica o pedido: job de gen antiga e descartado
+    };
+    struct Image {
+        FileTime written;
+        unsigned version = 1;
     };
 
-    std::mutex                       mutex;
-    std::condition_variable          cv;
-    std::map<std::string, Record>    records;
-    std::deque<std::string>          queue;
-    std::map<std::string, Clock::time_point> cooldown;   // canal que falhou: nao reenfileirar ate
-    std::vector<std::thread>         workers;
-    int                              limit = 12;
-    int                              running = 0;
-    bool                             stop  = false;
+    mutable std::mutex               mutex;
+    std::condition_variable          probeCv, captureCv, exitCv;
+    std::map<std::string, Record>    records;     // pedidos (por id de canal)
+    std::map<std::string, Image>     images;      // JPGs em disco (por nome seguro)
+    std::map<std::string, Clock::time_point> cooldown;
+    std::deque<std::string>          probeQueue, slowQueue, captureQueue;
+    uint64_t                         nextGen = 1;
+    unsigned                         nextVersion = 1;
+
+    int  configured = 0;                          // 0 = automatico
+    int  playbackLoad = 0;
+    int  probing = 0, slowProbing = 0, capturing = 0;
+    int  probeThreads = 0, captureThreads = 0;
+    int  capturesAlive = 0;                       // threads que ainda podem usar o libVLC
+    bool scanned = false;                         // indice de imagens carregado
+    bool stopping = false;
+    std::atomic<bool> cancelIo{false};            // interrompe os GETs ao encerrar
 
     std::string dir;
-    int         width = 256, height = 144, timeoutSec = 5, noDataMs = 2500;
+    int         width = 256, height = 144, timeoutSec = 10, noDataMs = 4000, cacheMinutes = 30;
 
     std::mutex          vlcMutex;
-    libvlc_instance_t*  vlc = nullptr;   // unica instancia do servico, compartilhada pelos workers
+    libvlc_instance_t*  vlc = nullptr;            // unica, compartilhada pelos workers
+
+    // --- com `mutex` na mao ---
+    int captureLimit() const {
+        if (configured > 0) return configured;
+        const int cores = std::max(1u, std::thread::hardware_concurrency());
+        if (playbackLoad >= 5) return 1;
+        if (playbackLoad >= 1) return std::max(1, cores / 2);
+        // A espera e quase toda de rede: num 4 nucleos/8 threads, 24 levaram 48
+        // canais a 90% em 8,9 s, contra 13,5 s com 12.
+        return std::clamp(cores * 3, 4, 24);
+    }
+    // Ha sondagem a fazer? A fila lenta so anda quando a normal esvazia, e em poucas
+    // vagas: servidor que nao responde seguraria todas.
+    bool canProbe() const {
+        if (!scanned || probing >= probeLimit() || captureQueue.size() >= kMaxReady) return false;
+        return !probeQueue.empty() || (!slowQueue.empty() && slowProbing < kMaxSlowProbes);
+    }
+    int probeLimit() const { return playbackLoad >= 5 ? 4 : playbackLoad >= 1 ? 12 : kMaxProbes; }
+
+    const Image* image(const std::string& id) const {
+        auto it = images.find(safeName(id));
+        return it != images.end() && FileTime::clock::now() - it->second.written < kMaxAge ? &it->second
+                                                                                          : nullptr;
+    }
+    bool fresh(const Image* img) const {
+        return img && FileTime::clock::now() - img->written < std::chrono::minutes(cacheMinutes);
+    }
+    bool alive(const std::string& id, uint64_t gen) const {
+        if (stopping) return false;
+        auto it = records.find(id);
+        return it != records.end() && it->second.gen == gen;
+    }
+    static void push(std::deque<std::string>& queue, const std::string& id, Priority priority) {
+        if (priority == Priority::High) queue.push_front(id);   // LIFO: o que acabou de aparecer
+        else                            queue.push_back(id);
+    }
+    void enqueue(const models::Channel& channel, Priority priority) {
+        Record& rec  = records[channel.id];
+        rec          = Record{};
+        rec.channel  = channel;
+        rec.priority = priority;
+        rec.gen      = nextGen++;
+        push(probeQueue, channel.id, priority);
+    }
+    void forget(const std::string& id) {
+        records.erase(id);
+        std::erase(probeQueue, id);
+        std::erase(slowQueue, id);
+        if (std::erase(captureQueue, id) > 0) probeCv.notify_one();   // abriu espaco na fila de prontos
+    }
 };
 
 namespace {
 
-// Ainda vale para este job? (servico parando, ou canal cancelado/refeito)
-bool alive(ThumbnailService::Impl& im, const std::string& id, uint64_t gen) {
+using Impl  = ThumbnailService::Impl;
+using State = ThumbnailService::State;
+
+bool alive(Impl& im, const std::string& id, uint64_t gen) {
     std::lock_guard<std::mutex> lock(im.mutex);
-    if (im.stop) return false;
-    auto it = im.records.find(id);
-    return it != im.records.end() && it->second.gen == gen;
+    return im.alive(id, gen);
 }
 
-libvlc_instance_t* ensureVlc(ThumbnailService::Impl& im) {
+// --- sondagem -------------------------------------------------------------------
+
+// Tudo que e http(s) e baixado aqui, pelo WinHTTP, e o VLC recebe so os bytes.
+// Alem de mais rapido, evita abrir dezenas de conexoes TLS do VLC em paralelo:
+// o HTTP/2 dele as vezes cifra um buffer invalido e derruba o processo
+// (0xC0000005 em libgnutls_plugin, visto com varias miniaturas ao mesmo tempo).
+
+struct Probe {
+    enum class Result { Ok, Dead, TimedOut, NoVideo } result = Result::Ok;
+    std::string url;      // o que passar ao VLC, se `media` for nulo
+    std::shared_ptr<const std::string> media;
+    std::string reason;   // para o log, quando nao e Ok
+};
+
+http::Response boundedGet(Impl& im, const std::string& url, const models::Channel& ch, int budgetMs, size_t maxBytes) {
+    http::Request req;
+    req.url            = url;
+    req.timeoutMs      = budgetMs;
+    req.totalTimeoutMs = budgetMs;
+    req.maxBytes       = maxBytes;    // um .ts ao vivo nunca termina
+    req.cancel         = &im.cancelIo;
+    req.headers["User-Agent"] = ch.userAgent.empty() ? vlcUserAgent() : ch.userAgent;
+    if (!ch.referrer.empty()) req.headers["Referer"] = ch.referrer;
+    return http::send(req);
+}
+
+// Valor de um atributo de #EXT-X-STREAM-INF ("" se ausente), sem as aspas.
+std::string hlsAttribute(const std::string& line, const std::string& name) {
+    for (size_t pos = line.find(name + "="); pos != std::string::npos; pos = line.find(name + "=", pos + 1)) {
+        if (pos > 0 && line[pos - 1] != ',' && line[pos - 1] != ':' && line[pos - 1] != ' ')
+            continue;   // AVERAGE-BANDWIDTH nao e BANDWIDTH
+        size_t begin = pos + name.size() + 1;
+        if (begin < line.size() && line[begin] == '"') {
+            const size_t end = line.find('"', begin + 1);
+            return line.substr(begin + 1, end == std::string::npos ? end : end - begin - 1);
+        }
+        const size_t end = line.find(',', begin);
+        return line.substr(begin, end == std::string::npos ? end : end - begin);
+    }
+    return {};
+}
+
+// Menor variante com video de um master ("" se nao e master ou nao ha nenhuma).
+std::string lowestVariant(const std::string& body, const std::string& baseUrl) {
+    std::string best, pendingInf;
+    long long bestBandwidth = 0;
+    for (std::string line : util::split(body, '\n')) {
+        line = util::trim(line);
+        if (util::startsWith(line, "#EXT-X-STREAM-INF")) { pendingInf = line; continue; }
+        if (line.empty() || line[0] == '#' || pendingInf.empty()) continue;
+        const std::string codecs = hlsAttribute(pendingInf, "CODECS");
+        const bool audioOnly = hlsAttribute(pendingInf, "RESOLUTION").empty() && !codecs.empty() &&
+                               codecs.find("avc") == std::string::npos && codecs.find("hvc") == std::string::npos &&
+                               codecs.find("hev") == std::string::npos && codecs.find("av01") == std::string::npos;
+        const long long bandwidth = std::atoll(hlsAttribute(pendingInf, "BANDWIDTH").c_str());
+        if (!audioOnly && (best.empty() || bandwidth < bestBandwidth)) {
+            best = http::resolveRelative(baseUrl, line);
+            bestBandwidth = bandwidth;
+        }
+        pendingInf.clear();
+    }
+    return best;
+}
+
+// O que uma playlist de midia HLS diz sobre o segmento a baixar.
+struct Segment {
+    std::string url, initUrl;      // initUrl: EXT-X-MAP (fMP4)
+    std::string keyUrl;            // AES-128; "" se nao cifrado
+    std::array<uint8_t, 16> iv{};
+    bool supported = true;         // falso: byte-range, SAMPLE-AES... deixa com o VLC
+};
+
+// Escolhe o penultimo segmento: recente o bastante para nao ter expirado, e nao
+// o ultimo, que alguns servidores anunciam antes de publicar.
+Segment pickSegment(const std::string& body, const std::string& baseUrl) {
+    Segment current;
+    std::vector<Segment> all;
+    unsigned long long sequence = 0;
+    bool explicitIv = false;
+    for (std::string line : util::split(body, '\n')) {
+        line = util::trim(line);
+        if (util::startsWith(line, "#EXT-X-MEDIA-SEQUENCE:")) {
+            sequence = std::strtoull(line.c_str() + 22, nullptr, 10);
+        } else if (util::startsWith(line, "#EXT-X-KEY:")) {
+            const std::string method = hlsAttribute(line, "METHOD");
+            current.keyUrl = method == "AES-128" ? http::resolveRelative(baseUrl, hlsAttribute(line, "URI")) : "";
+            current.supported = method == "NONE" || method == "AES-128";
+            const std::string iv = hlsAttribute(line, "IV");
+            explicitIv = iv.size() == 34;
+            for (size_t i = 0; explicitIv && i < 16; ++i)
+                current.iv[i] = static_cast<uint8_t>(std::strtoul(iv.substr(2 + i * 2, 2).c_str(), nullptr, 16));
+        } else if (util::startsWith(line, "#EXT-X-MAP:")) {
+            current.initUrl = http::resolveRelative(baseUrl, hlsAttribute(line, "URI"));
+            if (!hlsAttribute(line, "BYTERANGE").empty()) current.supported = false;
+        } else if (util::startsWith(line, "#EXT-X-BYTERANGE")) {
+            current.supported = false;
+        } else if (!line.empty() && line[0] != '#') {
+            Segment segment = current;
+            segment.url = http::resolveRelative(baseUrl, line);
+            if (!explicitIv)   // sem IV: o numero de sequencia em big-endian
+                for (int i = 0; i < 16; ++i)
+                    segment.iv[15 - i] = i < 8 ? static_cast<uint8_t>(sequence >> (8 * i)) : 0;
+            all.push_back(std::move(segment));
+            ++sequence;
+        }
+    }
+    return all.empty() ? Segment{} : all[all.size() >= 2 ? all.size() - 2 : 0];
+}
+
+bool decryptAes128(std::string& data, const std::string& key, std::array<uint8_t, 16> iv) {
+    data.resize(data.size() / 16 * 16);   // o download pode ter parado no meio de um bloco
+    if (key.size() != 16 || data.empty()) return false;
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_KEY_HANDLE handle = nullptr;
+    ULONG written = 0;
+    const auto bytes = [](std::string& v) { return reinterpret_cast<PUCHAR>(v.data()); };
+    std::string keyCopy = key;
+    const bool ok =
+        BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_AES_ALGORITHM, nullptr, 0) == 0 &&
+        BCryptSetProperty(algorithm, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_CBC,
+                          sizeof(BCRYPT_CHAIN_MODE_CBC), 0) == 0 &&
+        BCryptGenerateSymmetricKey(algorithm, &handle, nullptr, 0, bytes(keyCopy), 16, 0) == 0 &&
+        BCryptDecrypt(handle, bytes(data), (ULONG)data.size(), nullptr, iv.data(), 16, bytes(data),
+                      (ULONG)data.size(), &written, 0) == 0;
+    if (handle) BCryptDestroyKey(handle);
+    if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
+    return ok;
+}
+
+bool isPlaylist(const std::string& body) { return body.find("#EXTM3U") < 16; }
+
+// Tempo esgotado nao prova que o canal morreu; 404, recusa e DNS provam.
+bool timedOut(const http::Response& r) {
+    return r.status == 0 && (r.error == "timeout" || r.error.find("win32 12002") != std::string::npos);
+}
+
+Probe probe(Impl& im, const models::Channel& ch, int budgetMs) {
+    Probe out;
+    out.url = ch.url;
+    if (!util::startsWith(ch.url, "http://") && !util::startsWith(ch.url, "https://")) return out;
+
+    const auto dead = [&](const http::Response& r, const char* what) {
+        out.result = timedOut(r) ? Probe::Result::TimedOut : Probe::Result::Dead;
+        out.reason = std::string(what) + (r.status ? "HTTP " + std::to_string(r.status) : r.error);
+        return out;
+    };
+    http::Response list = boundedGet(im, ch.url, ch, budgetMs, kMediaBytes);
+    if (!list.ok()) return dead(list, "");
+
+    if (!isPlaylist(list.body)) {
+        const auto type = list.headers.find("content-type");
+        if (type != list.headers.end() && util::startsWith(util::lower(type->second), "audio/"))
+            out.result = Probe::Result::NoVideo;
+        else if (list.body.size() > 64 * 1024)   // .ts, .mp4...; o resto (ex.: DASH) fica com o VLC
+            out.media = std::make_shared<const std::string>(std::move(list.body));
+        return out;
+    }
+
+    const std::string variant = lowestVariant(list.body, list.finalUrl.empty() ? ch.url : list.finalUrl);
+    if (!variant.empty()) {
+        // Muitos canais mortos ainda servem o master; quem da 404 e a variante.
+        list = boundedGet(im, variant, ch, budgetMs, kMediaBytes);
+        if (!list.ok()) return dead(list, "variante: ");
+        out.url = variant;
+    }
+    const Segment segment = pickSegment(list.body, list.finalUrl.empty() ? out.url : list.finalUrl);
+    if (segment.url.empty()) { list.error = "playlist sem segmentos"; list.status = 0; return dead(list, ""); }
+    if (!segment.supported) return out;
+
+    // fMP4 cortado no meio nao decodifica bem; TS, sim.
+    http::Response media = boundedGet(im, segment.url, ch, std::max(kMediaTimeoutMs, budgetMs),
+                                      segment.initUrl.empty() ? kMediaBytes : 4 * kMediaBytes);
+    if (!media.ok() || media.body.empty()) return dead(media, "segmento: ");
+    if (!segment.keyUrl.empty()) {
+        const http::Response key = boundedGet(im, segment.keyUrl, ch, budgetMs, 64);
+        if (!key.ok()) return dead(key, "chave: ");
+        if (!decryptAes128(media.body, key.body, segment.iv)) return out;
+    }
+    if (!segment.initUrl.empty()) {
+        http::Response init = boundedGet(im, segment.initUrl, ch, budgetMs, kMediaBytes);
+        if (!init.ok()) return dead(init, "init: ");
+        media.body.insert(0, init.body);
+    }
+    out.media = std::make_shared<const std::string>(std::move(media.body));
+    return out;
+}
+
+// --- captura --------------------------------------------------------------------
+
+libvlc_instance_t* ensureVlc(Impl& im) {
     std::lock_guard<std::mutex> lock(im.vlcMutex);
     if (!im.vlc) {
         // Sem janela, sem audio: vout vmem (callbacks), aout dummy.
@@ -171,7 +454,7 @@ bool frameHasContent(const uint8_t* y, unsigned pitch, unsigned lines, unsigned 
     size_t n = 0;
     for (unsigned r = 0; r < lines; r += 3)
         for (unsigned x = 0; x < w; x += 7) { sum += y[static_cast<size_t>(r) * pitch + x]; ++n; }
-    return n > 0 && sum / n > 22;   // preto em range limitado e Y=16   // abaixo disso e preto (fade-in escuro conta como valido no deadline)
+    return n > 0 && sum / n > 22;   // preto em range limitado e Y=16
 }
 
 void vmemDisplay(void* opaque, void*) {
@@ -260,342 +543,437 @@ bool writeJpeg(const std::string& path, const std::vector<uint8_t>& bgra, UINT w
     return ok;
 }
 
+// Leitura de um trecho em memoria pelo libVLC (libvlc_media_new_callbacks).
+struct MemoryMedia {
+    std::shared_ptr<const std::string> data;
+    uint64_t pos = 0;
+};
+int memoryOpen(void* opaque, void** stream, uint64_t* size) {
+    auto* m = static_cast<MemoryMedia*>(opaque);
+    m->pos = 0;
+    *stream = m;
+    *size = m->data->size();
+    return 0;
+}
+ssize_t memoryRead(void* stream, unsigned char* buffer, size_t length) {
+    auto* m = static_cast<MemoryMedia*>(stream);
+    const size_t n = std::min<size_t>(length, m->data->size() - static_cast<size_t>(m->pos));
+    std::memcpy(buffer, m->data->data() + m->pos, n);
+    m->pos += n;
+    return static_cast<ssize_t>(n);
+}
+int memorySeek(void* stream, uint64_t offset) {
+    auto* m = static_cast<MemoryMedia*>(stream);
+    if (offset > m->data->size()) return -1;
+    m->pos = offset;
+    return 0;
+}
+void memoryClose(void*) {}
+
+// Leitor do VLC para esses bytes, ou "" se o formato nao for reconhecido.
+//
+// Sempre que possivel ele e dito explicitamente. Sem isso o VLC testa se a midia
+// e DASH, abrindo o libxml, e duas aberturas ao mesmo tempo liberam a mesma
+// memoria global dele duas vezes: o heap corrompe e o processo cai depois, em
+// qualquer lugar. Confirmado com page heap: 4 quedas em 9 rodadas de 7 s.
+const char* demuxFor(const std::string& data) {
+    const auto at = [&](size_t i) { return i < data.size() ? static_cast<uint8_t>(data[i]) : 0; };
+    if (at(0) == 0x47 && at(188) == 0x47) return "ts";
+    if (at(4) == 0x47 && at(196) == 0x47) return "ts";   // M2TS, com 4 bytes de tempo
+    const std::string box = data.substr(0, 8).size() == 8 ? data.substr(4, 4) : "";
+    if (box == "ftyp" || box == "styp" || box == "moov" || box == "moof" || box == "sidx") return "mp4";
+    if (at(0) == 0x1A && at(1) == 0x45 && at(2) == 0xDF && at(3) == 0xA3) return "mkv";
+    if (at(0) == 0 && at(1) == 0 && at(2) == 1 && at(3) == 0xBA) return "ps";
+    if (data.compare(0, 4, "RIFF") == 0) return "avi";
+    return "";
+}
+
 // Abre o stream no player do worker (reutilizado: so troca a midia), espera o
 // primeiro quadro com conteudo e grava o JPG em tmpPath.
-Outcome capture(ThumbnailService::Impl& im, const models::Channel& ch, uint64_t gen,
+// Com `data`, decodifica esse trecho; sem ele, o VLC abre `playUrl` por conta propria.
+Outcome capture(Impl& im, const models::Channel& ch, const std::string& playUrl,
+                std::shared_ptr<const std::string> data, uint64_t gen,
                 const std::string& tmpPath, libvlc_media_player_t*& mp) {
     libvlc_instance_t* vlc = ensureVlc(im);
     if (!vlc) return Outcome::Failed;
-    if (!mp) {
-        mp = libvlc_media_player_new(vlc);
-        if (!mp) { LOG_W("thumb: libvlc_media_player_new falhou"); return Outcome::Failed; }
-    }
+    if (!mp) mp = libvlc_media_player_new(vlc);
+    if (!mp) return Outcome::Failed;
 
-    libvlc_media_t* media = libvlc_media_new_location(vlc, ch.url.c_str());
+    const std::string demux = data ? demuxFor(*data) : "";
+    // Formato desconhecido pode chegar ao libxml (ver demuxFor): um por vez.
+    static std::mutex& unknownFormat = *new std::mutex;
+    std::unique_lock<std::mutex> alone(unknownFormat, std::defer_lock);
+    if (demux.empty()) alone.lock();
+
+    MemoryMedia memory{std::move(data)};   // vive ate o stop, no fim desta funcao
+    libvlc_media_t* media = memory.data
+        ? libvlc_media_new_callbacks(vlc, memoryOpen, memoryRead, memorySeek, memoryClose, &memory)
+        : libvlc_media_new_location(vlc, playUrl.c_str());
     if (!media) return Outcome::Failed;
     if (!ch.referrer.empty())
         libvlc_media_add_option(media, (":http-referrer=" + ch.referrer).c_str());
     if (!ch.userAgent.empty())
         libvlc_media_add_option(media, (":http-user-agent=" + ch.userAgent).c_str());
-    // Qualidade e decodificacao baratas: 240p, sem audio/legenda, buffer curto,
-    // filtro de loop simplificado e uma thread de decodificacao por player.
-    libvlc_media_add_option(media, ":adaptive-logic=lowest");
-    libvlc_media_add_option(media, ":adaptive-maxheight=240");
-    libvlc_media_add_option(media, ":network-caching=300");
-    libvlc_media_add_option(media, ":no-audio");
-    libvlc_media_add_option(media, ":no-sub-autodetect-file");
-    libvlc_media_add_option(media, ":no-video-title-show");
-    libvlc_media_add_option(media, ":avcodec-hw=none");
-    libvlc_media_add_option(media, ":avcodec-skiploopfilter=4");
-    libvlc_media_add_option(media, ":avcodec-fast");
-    libvlc_media_add_option(media, ":avcodec-threads=1");
-    libvlc_media_add_option(media, ":clock-jitter=0");
-
-    // Reaproveitamento limpo: para a midia anterior e espera o estado parado
-    // antes de trocar a midia (set_media em player tocando deixa estado sujo).
-    libvlc_media_player_stop(mp);
-    for (int i = 0; i < 40; ++i) {
-        const libvlc_state_t prev = libvlc_media_player_get_state(mp);
-        if (prev == libvlc_Stopped || prev == libvlc_NothingSpecial || prev == libvlc_Error) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    }
+    // Qualidade e decodificacao baratas, uma thread de decodificacao por player.
+    for (const char* option : {":adaptive-logic=lowest", ":adaptive-maxheight=240", ":network-caching=300",
+                               ":no-audio", ":avcodec-hw=none", ":avcodec-skiploopfilter=4",
+                               ":avcodec-fast", ":avcodec-threads=1", ":clock-jitter=0"})
+        libvlc_media_add_option(media, option);
+    if (!memory.data) libvlc_media_add_option(media, VlcPlayer::kNoFalseStart);
+    if (!demux.empty()) libvlc_media_add_option(media, (":demux=" + demux).c_str());
     libvlc_media_player_set_media(mp, media);
     libvlc_media_release(media);
 
     VmemCtx ctx;
-    // Formato via callbacks: o libVLC pede I420 e recebe os pitches alinhados.
     ctx.targetW = static_cast<unsigned>(im.width);
     ctx.targetH = static_cast<unsigned>(im.height);
     libvlc_video_set_format_callbacks(mp, formatSetup, formatCleanup);
     libvlc_video_set_callbacks(mp, vmemLock, vmemUnlock, vmemDisplay, &ctx);
 
-    // Para o player, desliga os callbacks (o ctx sai de escopo) e libera o decoder.
-    auto cleanup = [&]() {
-        libvlc_media_player_stop(mp);
-        libvlc_video_set_callbacks(mp, nullptr, nullptr, nullptr, nullptr);
-    };
-
     const auto start = Clock::now();
-    const auto deadline = start + std::chrono::seconds(im.timeoutSec);
+    Clock::time_point firstFrame{};
+    bool playingSeen = false;
+    Outcome outcome = Outcome::Failed;
+    std::string why;
     libvlc_media_player_play(mp);
 
-    Clock::time_point playingSince{};
-    bool playingSeen = false;
-
     for (;;) {
+        std::this_thread::sleep_for(kPoll);
         const auto now = Clock::now();
-        if (!alive(im, ch.id, gen)) { LOG_W("thumb fail 1 (cancelado/refeito): " + ch.name); cleanup(); return Outcome::Failed; }
-        // No prazo final: aceita o ultimo quadro que chegou (mesmo sem conteudo) em vez de descartar.
-        if (now >= deadline) {
-            if (ctx.ready.load()) { LOG_W("thumb deadline: aceito ultimo quadro de " + ch.name); break; }
-            // Radio: tocando e sem faixa de video no fim da espera. Decidir antes marcava TV lenta como radio.
-            const bool radio = playingSeen && libvlc_video_get_track_count(mp) == 0;
-            LOG_W(std::string(radio ? "thumb novideo (radio)" : "thumb fail 4 (timeout sem quadro)") + ": " + ch.name);
-            cleanup();
-            return radio ? Outcome::NoVideo : Outcome::Failed;
-        }
+        if (!alive(im, ch.id, gen)) break;
+        const bool haveFrame = ctx.ready.load();
+        if (haveFrame && firstFrame == Clock::time_point{}) firstFrame = now;
 
-        // Nenhum quadro em 2,5 s: stream lento ou morto. Descarta.
-        if (!ctx.ready.load() && now - start >= std::chrono::milliseconds(im.noDataMs)) {
-            const bool radio = playingSeen && libvlc_video_get_track_count(mp) == 0;
-            LOG_W(std::string(radio ? "thumb novideo (radio)" : "thumb fail 2 (sem dados em " + std::to_string(im.noDataMs) + " ms)") + ": " + ch.name);
-            cleanup();
-            return radio ? Outcome::NoVideo : Outcome::Failed;
-        }
+        // Aceita: quadro com conteudo; ou so vieram escuros por tempo demais.
+        if (ctx.good.load() || (haveFrame && now - firstFrame >= kDarkFrameWait)) { outcome = Outcome::Done; break; }
 
         const libvlc_state_t st = libvlc_media_player_get_state(mp);
-        if (st == libvlc_Error || st == libvlc_Ended) { LOG_W("thumb fail 3 (erro do VLC, estado " + std::to_string((int)st) + "): " + ch.name); cleanup(); return Outcome::Failed; }
+        if (st == libvlc_Playing) playingSeen = true;
+        const bool ended   = st == libvlc_Error || st == libvlc_Ended;
+        // Quem ja toca so o audio merece o prazo inteiro: em TV lenta o video chega depois.
+        const bool expired = now - start >= std::chrono::seconds(im.timeoutSec) ||
+                             (!haveFrame && !playingSeen && now - start >= std::chrono::milliseconds(im.noDataMs));
+        if (!ended && !expired) continue;
+        if (haveFrame) outcome = Outcome::Done;
+        else if (!ended && playingSeen && libvlc_video_get_track_count(mp) == 0) outcome = Outcome::NoVideo;
+        else why = ended ? "erro do VLC" : "nenhum quadro no prazo";
+        break;
+    }
+    // So depois do stop os callbacks param de usar `ctx`.
+    libvlc_media_player_stop(mp);
+    libvlc_video_set_callbacks(mp, nullptr, nullptr, nullptr, nullptr);
 
-        if (st == libvlc_Playing && !playingSeen) { playingSeen = true; playingSince = now; }
-        // Quadro com conteudo: pronto. Se so vierem quadros pretos, aceita o ultimo apos 1,5 s.
-        if (ctx.good.load() || (ctx.ready.load() && now - start >= kSettle)) break;
-        std::this_thread::sleep_for(kPoll);
+    if (outcome == Outcome::Done) {
+        const auto bgra = i420ToBgra(ctx, ctx.targetW, ctx.targetH);
+        if (!writeJpeg(tmpPath, bgra, ctx.targetW, ctx.targetH, 70)) {
+            outcome = Outcome::Failed;
+            why = "falha ao gravar o JPG";
+        }
     }
-
-    std::vector<uint8_t> frame;
-    {
-        std::lock_guard<std::mutex> lock(ctx.mutex);
-        frame = ctx.latest;
-    }
-    cleanup();
-    if (frame.size() < ctx.frameBytes) return Outcome::Failed;
-    const std::vector<uint8_t> bgra = i420ToBgra(ctx, static_cast<unsigned>(im.width), static_cast<unsigned>(im.height));
-    if (!writeJpeg(tmpPath, bgra, static_cast<UINT>(im.width), static_cast<UINT>(im.height), 70)) {
-        LOG_W("thumb: falha ao gravar JPG de " + ch.name);
-        return Outcome::Failed;
-    }
-    return Outcome::Done;
+    if (!why.empty()) LOG_W("thumb: " + ch.name + ": " + why);
+    return outcome;
 }
 
-void workerLoop(ThumbnailService::Impl& im) {
-    // WIC (JPG) precisa de COM neste thread.
-    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    struct ComGuard {
-        bool active;
-        ~ComGuard() { if (active) CoUninitialize(); }
-    } comGuard{SUCCEEDED(comResult)};
+// --- threads --------------------------------------------------------------------
 
-    // Um player por worker, reutilizado entre canais (so troca a midia).
-    libvlc_media_player_t* mp = nullptr;
+// Fim de um pedido, com `mutex` na mao.
+void finish(Impl& im, const std::string& id, State state) {
+    im.records[id].state = state;
+    if (state == State::Failed) im.cooldown[id] = Clock::now() + kFailCooldown;
+}
 
+// Carrega o indice de imagens uma vez. Ate la ninguem captura, para nao refazer
+// o que ja esta em disco.
+void scanImages(Impl& im) {
+    std::map<std::string, Impl::Image> found;
+    std::error_code ec;
+    fs::create_directories(im.dir, ec);
+    for (fs::directory_iterator it(im.dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = toUtf8(it->path().filename());
+        if (name.size() <= 4 || name.substr(name.size() - 4) != ".jpg") continue;
+        std::error_code entryError;
+        const std::string stem = name.substr(0, name.size() - 4);
+        if (stem.find('.') != std::string::npos) {   // <id>.<gen>.tmp.jpg de uma execucao interrompida
+            fs::remove(it->path(), entryError);
+            continue;
+        }
+        const FileTime written = it->last_write_time(entryError);
+        if (!entryError) found[stem] = {written, 1};
+    }
+    std::lock_guard<std::mutex> lock(im.mutex);
+    im.images.merge(found);
+    im.nextVersion = 2;
+    im.scanned = true;
+    im.probeCv.notify_all();
+}
+
+void probeLoop(Impl& im) {
+    std::unique_lock<std::mutex> lock(im.mutex);
     for (;;) {
-        std::unique_lock<std::mutex> lock(im.mutex);
-        im.cv.wait(lock, [&] {
-            return im.stop || (!im.queue.empty() && im.running < im.limit);
+        im.probeCv.wait(lock, [&] {
+            return im.stopping || im.canProbe();
         });
-        if (im.stop) break;
-
-        const std::string id = im.queue.front();
-        im.queue.pop_front();
+        if (im.stopping) return;
+        const bool slow = im.probeQueue.empty();
+        auto& queue = slow ? im.slowQueue : im.probeQueue;
+        const std::string id = queue.front();
+        queue.pop_front();
         auto it = im.records.find(id);
-        if (it == im.records.end() || it->second.state != ThumbnailService::State::Pending)
-            continue;   // duplicado na fila, cancelado ou ja em andamento
-
-        it->second.state = ThumbnailService::State::Running;
+        if (it == im.records.end() || it->second.state != State::Pending || it->second.probed) continue;
         const uint64_t gen = it->second.gen;
         const models::Channel channel = it->second.channel;
-        ++im.running;
+        ++im.probing;
+        im.slowProbing += slow;
         lock.unlock();
+        const Probe result = probe(im, channel, slow ? kSlowProbeTimeoutMs : kProbeTimeoutMs);
+        if (!result.reason.empty() && alive(im, id, gen))
+            LOG_W("thumb: " + channel.name + ": " + result.reason +
+                  (result.result == Probe::Result::TimedOut && !slow ? " (tenta de novo no fim da fila)" : ""));
+        lock.lock();
+        --im.probing;
+        im.slowProbing -= slow;
+        if (im.alive(id, gen)) {
+            Impl::Record& rec = im.records[id];
+            if (result.result == Probe::Result::Ok) {
+                rec.probed  = true;
+                rec.playUrl = result.url;
+                rec.media   = result.media;
+                Impl::push(im.captureQueue, id, rec.priority);
+                im.captureCv.notify_one();
+            } else if (result.result == Probe::Result::TimedOut && !slow) {
+                rec.slow = true;
+                im.slowQueue.push_back(id);
+            } else {
+                finish(im, id, result.result == Probe::Result::NoVideo ? State::NoVideo : State::Failed);
+            }
+        }
+        im.probeCv.notify_one();
+    }
+}
 
-        // Snapshot em arquivo temporario proprio do job; so vira o final se ainda valer.
-        const std::string tmp = toUtf8(fs::path(im.dir) /
-            (safeName(id) + "." + std::to_string(gen) + ".tmp.jpg"));
-        const Outcome outcome = capture(im, channel, gen, tmp, mp);
+void captureLoop(Impl& im) {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);   // WIC
+    libvlc_media_player_t* mp = nullptr;                                 // um por thread, reutilizado
+    std::unique_lock<std::mutex> lock(im.mutex);
+    for (;;) {
+        im.captureCv.wait(lock, [&] {
+            return im.stopping || (!im.captureQueue.empty() && im.capturing < im.captureLimit());
+        });
+        if (im.stopping) break;
+        const std::string id = im.captureQueue.front();
+        im.captureQueue.pop_front();
+        auto it = im.records.find(id);
+        if (it == im.records.end() || it->second.state != State::Pending || !it->second.probed) continue;
+        it->second.state = State::Running;
+        const uint64_t gen = it->second.gen;
+        const models::Channel channel = it->second.channel;
+        const std::string playUrl = it->second.playUrl;
+        auto media = std::move(it->second.media);
+        ++im.capturing;
+        lock.unlock();
+        im.probeCv.notify_one();   // abriu espaco na fila de prontos
+
+        // Grava ao lado e renomeia por cima: a imagem antiga vale ate a nova existir.
+        const std::string tmp = toUtf8(fs::path(im.dir) / (safeName(id) + "." + std::to_string(gen) + ".tmp.jpg"));
+        Outcome outcome = capture(im, channel, playUrl, std::move(media), gen, tmp, mp);
+        std::error_code ec;
+        if (outcome == Outcome::Done) {
+            fs::rename(tmp, finalPath(im.dir, id), ec);
+            if (ec) {
+                outcome = Outcome::Failed;
+                LOG_W("thumb: " + channel.name + ": " + ec.message());
+                fs::remove(tmp, ec);
+            }
+        }
 
         lock.lock();
-        --im.running;
-        auto rec = im.records.find(id);
-        const bool current = !im.stop && rec != im.records.end() && rec->second.gen == gen;
-        if (current && outcome == Outcome::Done) {
-            std::error_code ec;
-            fs::rename(tmp, finalPath(im.dir, id), ec);
-            rec->second.state = ec ? ThumbnailService::State::Failed : ThumbnailService::State::Done;
-        } else if (current && outcome == Outcome::NoVideo) {
-            rec->second.state = ThumbnailService::State::NoVideo;
-        } else if (current) {
-            rec->second.state = ThumbnailService::State::Failed;
-            im.cooldown[id] = Clock::now() + kFailCooldown;   // falha real: nao reenfileirar logo
-        }
-        if (!current || outcome != Outcome::Done) {
-            std::error_code ec;
-            fs::remove(tmp, ec);
-        }
-        im.cv.notify_all();
+        --im.capturing;
+        // A imagem vale mesmo que o card tenha saido da tela no meio do caminho.
+        if (outcome == Outcome::Done) im.images[safeName(id)] = {FileTime::clock::now(), im.nextVersion++};
+        if (im.alive(id, gen))
+            finish(im, id, outcome == Outcome::Done ? State::Done
+                         : outcome == Outcome::NoVideo ? State::NoVideo : State::Failed);
+        im.captureCv.notify_one();
     }
-
-    // Libera o player deste worker antes de sair (a instancia e liberada pelo destrutor).
+    lock.unlock();
     if (mp) libvlc_media_player_release(mp);
+    if (SUCCEEDED(com)) CoUninitialize();
+    lock.lock();
+    --im.capturesAlive;
+    im.exitCv.notify_all();
+}
+
+// Threads soltas que seguram o Impl: uma presa na rede nao impede o app de fechar.
+void spawn(const std::shared_ptr<Impl>& im, void (*loop)(Impl&)) {
+    std::thread([im, loop] { loop(*im); }).detach();
+}
+
+// Cria threads so ate o limite em vigor, e acorda quem puder trabalhar.
+void ensureThreads(const std::shared_ptr<Impl>& im) {
+    while (im->probeThreads < im->probeLimit())     { ++im->probeThreads;   spawn(im, probeLoop); }
+    while (im->captureThreads < im->captureLimit()) {
+        ++im->captureThreads;
+        ++im->capturesAlive;
+        spawn(im, captureLoop);
+    }
+    im->probeCv.notify_all();
+    im->captureCv.notify_all();
 }
 
 } // namespace
 
 ThumbnailService::ThumbnailService(Options options)
-    : m_impl(std::make_unique<Impl>()) {
+    : m_impl(std::make_shared<Impl>()) {
     m_dir = options.dir.empty() ? defaultDir() : options.dir;
-    std::error_code ec;
-    fs::create_directories(m_dir, ec);
-    m_impl->dir        = m_dir;
-    m_impl->width      = std::max(16, options.width);
-    m_impl->height     = std::max(16, options.height);
-    m_impl->timeoutSec = std::max(1, options.timeoutSec);
-    m_impl->noDataMs   = std::max(500, options.noDataMs);
-    m_impl->limit      = std::clamp(options.concurrency, 1, kPoolThreads);
-    m_cacheMinutes     = std::max(0, options.cacheMinutes);
+    Impl& im = *m_impl;
+    im.dir          = m_dir;
+    im.width        = std::max(16, options.width);
+    im.height       = std::max(16, options.height);
+    im.timeoutSec   = std::max(1, options.timeoutSec);
+    im.noDataMs     = std::max(500, options.noDataMs);
+    im.cacheMinutes = std::max(0, options.cacheMinutes);
+    im.configured   = std::clamp(options.concurrency, 0, kMaxCaptures);
 
-    for (int i = 0; i < kPoolThreads; ++i)
-        m_impl->workers.emplace_back(workerLoop, std::ref(*m_impl));
+    std::lock_guard<std::mutex> lock(im.mutex);
+    spawn(m_impl, scanImages);
 }
 
 ThumbnailService::~ThumbnailService() {
-    {
-        std::lock_guard<std::mutex> lock(m_impl->mutex);
-        m_impl->stop = true;
-        m_impl->queue.clear();
-        for (auto& [id, rec] : m_impl->records) {
-            ++rec.gen;   // jobs em andamento abortam no proximo poll
-            if (rec.state == State::Pending || rec.state == State::Running)
-                rec.state = State::Failed;
-        }
-    }
-    m_impl->cv.notify_all();
-    for (auto& t : m_impl->workers)
-        if (t.joinable()) t.join();
-    if (m_impl->vlc) {
-        libvlc_release(m_impl->vlc);
-        m_impl->vlc = nullptr;
-    }
+    Impl& im = *m_impl;
+    std::unique_lock<std::mutex> lock(im.mutex);
+    im.stopping = true;
+    im.cancelIo = true;
+    im.records.clear();
+    im.probeCv.notify_all();
+    im.captureCv.notify_all();
+    // So as capturas importam (usam o libVLC). Uma sondagem presa num GET termina
+    // sozinha em ate 2,5 s, ou morre com o processo.
+    const bool finished = im.exitCv.wait_for(lock, std::chrono::milliseconds(800),
+                                             [&] { return im.capturesAlive == 0; });
+    if (finished && im.vlc) libvlc_release(im.vlc);   // se alguem ficou preso, ainda usa a instancia
 }
 
-void ThumbnailService::request(const models::Channel& channel) {
-    request(channel, Priority::High);
-}
+void ThumbnailService::request(const models::Channel& channel) { request(channel, Priority::High); }
 
 void ThumbnailService::request(const models::Channel& channel, Priority priority) {
-    // Cache por arquivo: miniatura recente e reutilizada sem recapturar.
-    {
-        const fs::path fp = finalPath(m_dir, channel.id);
-        std::error_code ec;
-        if (fs::exists(fp, ec) && !ec) {
-            const auto age = fs::file_time_type::clock::now() - fs::last_write_time(fp, ec);
-            if (!ec && age < std::chrono::minutes(m_cacheMinutes)) {
-                std::lock_guard<std::mutex> lock(m_impl->mutex);
-                auto cached = m_impl->records.find(channel.id);
-                if (cached == m_impl->records.end()) {
-                    Impl::Record rec;
-                    rec.channel = channel;
-                    rec.state   = State::Done;
-                    m_impl->records.emplace(channel.id, std::move(rec));
-                } else if (cached->second.state != State::Running) {
-                    cached->second.state = State::Done;
-                }
-                return;
+    if (channel.id.empty() || channel.url.empty()) return;
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    Impl& im = *m_impl;
+
+    auto it = im.records.find(channel.id);
+    if (it != im.records.end()) {
+        Impl::Record& rec = it->second;
+        if (rec.state == State::Running || rec.state == State::NoVideo) return;
+        if (rec.state == State::Pending) {
+            // Era pre-busca e agora esta na tela: passa para a frente.
+            if (priority == Priority::High && rec.priority == Priority::Low) {
+                rec.priority = Priority::High;
+                if (rec.slow && !rec.probed) return;   // a segunda chance continua sem pressa
+                auto& queue = rec.probed ? im.captureQueue : im.probeQueue;
+                if (std::erase(queue, channel.id) > 0) queue.push_front(channel.id);
             }
+            return;
         }
     }
 
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
-    if (m_impl->stop || channel.id.empty() || channel.url.empty()) return;
-
-    // Canal que falhou recentemente: nao entra de novo na fila.
-    auto cd = m_impl->cooldown.find(channel.id);
-    if (cd != m_impl->cooldown.end()) {
+    const Impl::Image* img = im.image(channel.id);
+    if (im.fresh(img)) return;
+    if (auto cd = im.cooldown.find(channel.id); cd != im.cooldown.end()) {
         if (Clock::now() < cd->second) return;
-        m_impl->cooldown.erase(cd);
+        im.cooldown.erase(cd);
     }
-
-    auto it = m_impl->records.find(channel.id);
-    if (it != m_impl->records.end()) {
-        const State st = it->second.state;
-        if (st == State::Pending || st == State::Running || st == State::NoVideo) return;
-        if (st == State::Done && fs::exists(finalPath(m_dir, channel.id))) return;
-        it->second.channel = channel;
-        it->second.state   = State::Pending;
-        ++it->second.gen;
-    } else {
-        Impl::Record rec;
-        rec.channel = channel;
-        m_impl->records.emplace(channel.id, std::move(rec));
-    }
-    if (priority == Priority::High) m_impl->queue.push_front(channel.id);  // LIFO: visivel agora
-    else                            m_impl->queue.push_back(channel.id);   // pre-busca
-    m_impl->cv.notify_all();
+    // Ja ha imagem na tela: atualizar pode esperar quem nao tem nenhuma.
+    im.enqueue(channel, img ? Priority::Low : priority);
+    ensureThreads(m_impl);
 }
 
 std::string ThumbnailService::path(const std::string& channelId) const {
-    const fs::path p = finalPath(m_dir, channelId);
-    std::error_code ec;
-    return fs::exists(p, ec) ? toUtf8(p) : std::string();
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    return m_impl->image(channelId) ? toUtf8(finalPath(m_dir, channelId)) : std::string();
+}
+
+unsigned ThumbnailService::version(const std::string& channelId) const {
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    const Impl::Image* img = m_impl->image(channelId);
+    return img ? img->version : 0;
 }
 
 ThumbnailService::State ThumbnailService::state(const std::string& channelId) const {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if (m_impl->image(channelId)) return State::Done;
     auto it = m_impl->records.find(channelId);
-    return it == m_impl->records.end() ? State::Pending : it->second.state;
+    // Done sem imagem: ela passou de 24 h ou foi apagada; o proximo request() refaz.
+    return it == m_impl->records.end() || it->second.state == State::Done ? State::Pending : it->second.state;
 }
 
 void ThumbnailService::refresh(const std::vector<models::Channel>& channels) {
-    for (const auto& ch : channels) {
-        if (ch.id.empty() || ch.url.empty()) continue;
-        std::error_code ec;
-        fs::remove(finalPath(m_dir, ch.id), ec);
-
-        std::lock_guard<std::mutex> lock(m_impl->mutex);
-        if (m_impl->stop) return;
-        m_impl->cooldown.erase(ch.id);   // refresh explicito ignora a quarentena
-        auto it = m_impl->records.find(ch.id);
-        if (it != m_impl->records.end()) {
-            it->second.channel = ch;
-            it->second.state   = State::Pending;
-            ++it->second.gen;    // descarta qualquer job anterior
-        } else {
-            Impl::Record rec;
-            rec.channel = ch;
-            m_impl->records.emplace(ch.id, std::move(rec));
-        }
-        m_impl->queue.push_front(ch.id);
-    }
     std::lock_guard<std::mutex> lock(m_impl->mutex);
-    m_impl->cv.notify_all();
+    // De tras para frente: como cada um entra na frente, o primeiro da lista sai primeiro.
+    for (auto ch = channels.rbegin(); ch != channels.rend(); ++ch) {
+        if (ch->id.empty() || ch->url.empty()) continue;
+        m_impl->forget(ch->id);
+        m_impl->cooldown.erase(ch->id);
+        m_impl->enqueue(*ch, Priority::High);
+    }
+    ensureThreads(m_impl);
 }
 
 void ThumbnailService::cancel(const std::string& channelId) {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     auto it = m_impl->records.find(channelId);
     if (it == m_impl->records.end()) return;
-    if (it->second.state != State::Pending && it->second.state != State::Running) return;
-    ++it->second.gen;                 // job em andamento aborta no proximo poll
-    it->second.state = State::Failed;
-    std::erase(m_impl->queue, channelId);
-    m_impl->cv.notify_all();
+    if (it->second.state == State::Pending || it->second.state == State::Running) m_impl->forget(channelId);
 }
 
 void ThumbnailService::cancelAll() {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
-    m_impl->queue.clear();
-    for (auto& [id, rec] : m_impl->records) {
-        if (rec.state == State::Pending || rec.state == State::Running) {
-            ++rec.gen;
-            rec.state = State::Failed;
+    m_impl->probeQueue.clear();
+    m_impl->slowQueue.clear();
+    m_impl->captureQueue.clear();
+    std::erase_if(m_impl->records, [](const auto& r) {
+        return r.second.state == State::Pending || r.second.state == State::Running;
+    });
+    m_impl->probeCv.notify_all();
+}
+
+void ThumbnailService::clearCache() {
+    cancelAll();
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    m_impl->images.clear();
+    m_impl->records.clear();
+    m_impl->cooldown.clear();
+    spawn(m_impl, [](Impl& im) {
+        std::error_code ec;
+        for (fs::directory_iterator it(im.dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code ignored;
+            // Sob o lock: uma captura que terminou agora ja esta no indice e fica.
+            std::lock_guard<std::mutex> guard(im.mutex);
+            const std::string stem = toUtf8(it->path().stem());
+            if (it->path().extension() == ".jpg" && stem.find('.') == std::string::npos && !im.images.count(stem))
+                fs::remove(it->path(), ignored);
         }
-    }
-    m_impl->cv.notify_all();
+    });
 }
 
 void ThumbnailService::setConcurrency(int n) {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
-    m_impl->limit = std::clamp(n, 1, kPoolThreads);
-    m_impl->cv.notify_all();
+    n = std::clamp(n, 0, kMaxCaptures);
+    if (n == m_impl->configured) return;
+    m_impl->configured = n;
+    ensureThreads(m_impl);
 }
 
 int ThumbnailService::concurrency() const {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
-    return m_impl->limit;
+    return m_impl->captureLimit();
+}
+
+void ThumbnailService::setPlaybackLoad(int activeStreams) {
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    activeStreams = std::max(0, activeStreams);
+    if (activeStreams == m_impl->playbackLoad) return;
+    m_impl->playbackLoad = activeStreams;
+    ensureThreads(m_impl);
 }
 
 } // namespace dfiptv::player
-
-
-
-
-
-

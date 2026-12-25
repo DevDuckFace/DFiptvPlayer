@@ -1,6 +1,9 @@
 #include "app/App.h"
 #include "core/Log.h"
 #include "core/Util.h"
+#include "ui/Args.h"
+#include "ui/Fonts.h"
+#include "ui/ScriptText.h"
 #include "ui/MainView.h"
 #include "ui/Theme.h"
 #include "ui/TextureCache.h"
@@ -15,14 +18,19 @@
 #include <windows.h>
 #include <dwmapi.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <string>
 #include <thread>
 
 namespace dfiptv {
 namespace {
 
-constexpr int kTitleBarHeight = 38;
+// Medidas lógicas (100%); a escala do Windows entra em App::init.
+constexpr int kTitleBarHeight = 36;
 constexpr int kStartWidth     = 1280;
 constexpr int kStartHeight    = 800;
 
@@ -55,7 +63,33 @@ bool App::init() {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 
-    m_window = glfwCreateWindow(kStartWidth, kStartHeight, "DF IPTV Player", nullptr, nullptr);
+    // Escala do monitor principal; muda sozinha se a janela for para outro.
+    float sx = 1.0f, sy = 1.0f;
+    if (GLFWmonitor* mon = glfwGetPrimaryMonitor()) glfwGetMonitorContentScale(mon, &sx, &sy);
+    const std::string forced = ui::argValue(L"--ui-scale");
+    m_scale = forced.empty() ? sx : (float)std::atof(forced.c_str());
+    m_scaleForced = !forced.empty();
+
+    int width = (int)(kStartWidth * m_scale), height = (int)(kStartHeight * m_scale);
+    if (GLFWmonitor* mon = glfwGetPrimaryMonitor()) {
+        int x = 0, y = 0, w = 0, h = 0;
+        glfwGetMonitorWorkarea(mon, &x, &y, &w, &h);
+        if (w > 0) width = std::min(width, w);
+        if (h > 0) height = std::min(height, h);
+    }
+    // --test-window LxA: tamanho exato, invisível, sem tomar o foco.
+    const std::string testSize = ui::argValue(L"--test-window");
+    const std::size_t sep = testSize.find('x');
+    const bool test = sep != std::string::npos;
+    if (test) {
+        width  = std::atoi(testSize.c_str());
+        height = std::atoi(testSize.c_str() + sep + 1);
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+    }
+
+    ui::perfMark("antes da janela");
+    m_window = glfwCreateWindow(width, height, "DF IPTV Player", nullptr, nullptr);
     if (!m_window) {
         LOG_E("cannot create window");
         glfwTerminate();
@@ -63,12 +97,18 @@ bool App::init() {
     }
     glfwMakeContextCurrent(m_window);
     glfwSwapInterval(0);   // o loop se controla com DwmFlush()
-    glfwSetWindowSizeLimits(m_window, 900, 560, GLFW_DONT_CARE, GLFW_DONT_CARE);
+    if (!test) glfwSetWindowSizeLimits(m_window, (int)(820 * m_scale), (int)(520 * m_scale), GLFW_DONT_CARE, GLFW_DONT_CARE);
+    glfwSetWindowUserPointer(m_window, this);
+    glfwSetWindowContentScaleCallback(m_window, [](GLFWwindow* w, float x, float) {
+        auto* app = static_cast<App*>(glfwGetWindowUserPointer(w));
+        if (!app->m_scaleForced) app->m_pendingScale = x;
+    });
 
+    ui::perfMark("janela criada");
     HWND hwnd = glfwGetWin32Window(m_window);
     applyDarkTitleBar(hwnd);
 
-    m_chrome.setCaptionHeight(kTitleBarHeight);
+    m_chrome.setCaptionHeight((int)(kTitleBarHeight * m_scale));
     m_chrome.install(hwnd);
 
     IMGUI_CHECKVERSION();
@@ -77,13 +117,32 @@ bool App::init() {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr;
 
-    ui::applyTheme();
-    m_fonts = ui::loadFonts(1.0f);
+    ui::applyTheme(m_scale);
+    ui::MainView::applySavedLanguage();
+    m_fonts = ui::loadFonts(m_scale);
 
-    ImGui_ImplGlfw_InitForOpenGL(m_window, true);
+    // Em teste o mouse e o teclado reais não entram; só os cliques simulados.
+    ImGui_ImplGlfw_InitForOpenGL(m_window, !test);
     ImGui_ImplOpenGL3_Init("#version 330");
 
+    ui::perfMark("fontes e OpenGL");
     m_mainView = new ui::MainView(*this);
+    ui::perfMark("telas criadas");
+
+    if (test) {
+        // Camuflada pelo DWM: renderiza inteira, mas não aparece para o usuário.
+        BOOL cloak = TRUE;
+        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+        RECT outer{}, client{};
+        SetWindowPos(hwnd, nullptr, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        GetWindowRect(hwnd, &outer);
+        GetClientRect(hwnd, &client);
+        SetWindowPos(hwnd, nullptr, 0, 0, width + (outer.right - outer.left) - client.right,
+                     height + (outer.bottom - outer.top) - client.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
 
     LOG_I("DFiptvPlayer started");
     m_running = true;
@@ -92,17 +151,13 @@ bool App::init() {
 
 void App::shutdown() {
     if (!m_window) return;
+    glfwHideWindow(m_window);   // some na hora; o resto termina sem a pessoa esperar
     delete m_mainView;
     m_mainView = nullptr;
-
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplGlfw_Shutdown();
-    ImGui::DestroyContext();
-
     m_chrome.uninstall();
-    glfwDestroyWindow(m_window);
+    // A janela e o OpenGL ficam para o Windows liberar: o processo termina logo em
+    // seguida, e desmontar milhares de texturas no driver chegou a levar 16 s.
     m_window = nullptr;
-    glfwTerminate();
     LOG_I("shut down cleanly");
 }
 
@@ -117,6 +172,9 @@ int App::run() {
 
         drainTasks();
         ui::TextureCache::get().processCompleted();
+        ui::shapedTextNewFrame();
+        if (m_pendingScale > 0.0f) applyPendingScale();
+        else if (ui::fontsNeedReload()) reloadFonts();
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
@@ -179,73 +237,89 @@ void* App::nativeWindowHandle() const {
 // ---------------------------------------------------------------------------
 // Quadro
 // ---------------------------------------------------------------------------
+// A janela foi para um monitor com outra escala: refaz medidas e fontes.
+void App::applyPendingScale() {
+    m_scale = m_pendingScale;
+    m_pendingScale = 0.0f;
+    ui::applyTheme(m_scale);
+    reloadFonts();
+    m_chrome.setCaptionHeight((int)(kTitleBarHeight * m_scale));
+}
+
+void App::reloadFonts() {
+    m_fonts = ui::loadFonts(m_scale);
+    ImGui_ImplOpenGL3_DestroyFontsTexture();
+    ImGui_ImplOpenGL3_CreateFontsTexture();
+}
+
 void App::drawFrame() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::Begin("##root", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    ImGui::PopStyleVar(2);
 
-    drawTitleBar();
+    // Em tela cheia só o vídeo aparece.
+    if (!m_chrome.fullscreen()) drawTitleBar();
     if (m_mainView) m_mainView->draw();
 
     ImGui::End();
 }
 
+// Barra de título: nome discreto e os três botões da janela, desenhados à mão.
 void App::drawTitleBar() {
-    const float height = (float)kTitleBarHeight;
+    const float height = ui::S((float)kTitleBarHeight);
+    const float buttonW = ui::S(46);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), ui::col::kPanel);
 
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(ui::col::kPanel));
-    ImGui::BeginChild("##titlebar", ImVec2(0, height), ImGuiChildFlags_None,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImFont* f = m_fonts.small_;
+    dl->AddText(f, f->FontSize, ImVec2(p.x + ui::S(16), std::floor(p.y + (height - f->FontSize) * 0.5f)),
+                ui::col::kTextDim, "DF IPTV Player");
 
-    ImGui::SetCursorPos(ImVec2(12.0f, (height - ImGui::GetTextLineHeight()) * 0.5f));
-    ImGui::PushFont(m_fonts.medium);
-    ImGui::TextUnformatted("DFiptvPlayer");
-    ImGui::PopFont();
-
-    // Três botões à direita: minimizar, maximizar/restaurar, fechar (desenhados à mão).
-    const float buttonW = 46.0f;
-    const float startX = ImGui::GetWindowWidth() - buttonW * 3.0f;
-    auto windowButton = [&](int index, bool close) -> bool {
-        ImGui::SetCursorPos(ImVec2(startX + buttonW * index, 0.0f));
-        ImGui::PushID(index);
+    bool overButton = false;
+    enum { Min, Max, Close };
+    auto windowButton = [&](int kind) {
+        ImGui::SetCursorScreenPos(ImVec2(p.x + width - buttonW * (3 - kind), p.y));
+        ImGui::PushID(kind);
         const bool clicked = ImGui::InvisibleButton("##wb", ImVec2(buttonW, height));
         const bool hovered = ImGui::IsItemHovered();
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const ImVec2 a = ImGui::GetItemRectMin();
-        const ImVec2 b = ImGui::GetItemRectMax();
-        if (hovered) dl->AddRectFilled(a, b, close ? IM_COL32(200, 50, 50, 255) : ui::col::kCardHover);
-        const ImVec2 c((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
-        const float r = 5.0f;
-        const ImU32 fg = ui::col::kText;
-        if (index == 0) {
-            dl->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x + r, c.y), fg, 1.3f);
-        } else if (index == 1) {
-            if (m_chrome.maximized()) {
-                dl->AddRect(ImVec2(c.x - r + 2, c.y - r), ImVec2(c.x + r + 2, c.y + r - 2), fg, 0.0f, 0, 1.3f);
-                dl->AddRectFilled(ImVec2(c.x - r, c.y - r + 2), ImVec2(c.x + r - 2, c.y + r), ui::col::kPanel);
-                dl->AddRect(ImVec2(c.x - r, c.y - r + 2), ImVec2(c.x + r - 2, c.y + r), fg, 0.0f, 0, 1.3f);
-            } else {
-                dl->AddRect(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), fg, 0.0f, 0, 1.3f);
-            }
+        overButton |= hovered || ImGui::IsItemActive();
+        const float t = ui::animate(ImGui::GetItemID(), hovered);
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        dl->AddRectFilled(a, b, ui::mixColor(ui::col::kPanel, kind == Close ? IM_COL32(200, 50, 50, 255) : ui::col::kCardHover, t));
+        const ImVec2 c(std::floor((a.x + b.x) * 0.5f) + 0.5f, std::floor((a.y + b.y) * 0.5f) + 0.5f);
+        const float r = ui::S(5), th = std::max(1.0f, 1.2f * ui::uiScale());
+        const ImU32 ink = ui::col::kText;
+        if (kind == Min) {
+            dl->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x + r, c.y), ink, th);
+        } else if (kind == Max && m_chrome.maximized()) {
+            const float o = ui::S(2);
+            dl->AddPolyline(std::array<ImVec2, 5>{ImVec2(c.x - r + o, c.y - r + o), ImVec2(c.x - r + o, c.y - r), ImVec2(c.x + r, c.y - r),
+                                                  ImVec2(c.x + r, c.y + r - o), ImVec2(c.x + r - o, c.y + r - o)}.data(), 5, ink, 0, th);
+            dl->AddRect(ImVec2(c.x - r, c.y - r + o), ImVec2(c.x + r - o, c.y + r), ink, 0, 0, th);
+        } else if (kind == Max) {
+            dl->AddRect(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), ink, 0, 0, th);
         } else {
-            dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), fg, 1.3f);
-            dl->AddLine(ImVec2(c.x + r, c.y - r), ImVec2(c.x - r, c.y + r), fg, 1.3f);
+            dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), ink, th);
+            dl->AddLine(ImVec2(c.x + r, c.y - r), ImVec2(c.x - r, c.y + r), ink, th);
         }
         ImGui::PopID();
         return clicked;
     };
-    if (windowButton(0, false)) m_chrome.minimize();
-    if (windowButton(1, false)) m_chrome.toggleMaximize();
-    if (windowButton(2, true)) m_chrome.close();
+    if (windowButton(Min)) m_chrome.minimize();
+    if (windowButton(Max)) m_chrome.toggleMaximize();
+    if (windowButton(Close)) m_chrome.close();
 
-    // Botões da barra: o clique tem de chegar à UI, não virar arrastar da legenda.
-    m_chrome.setBlockDrag(ImGui::IsAnyItemHovered());
-
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
+    // Sobre um botão, o clique vai para a interface em vez de arrastar a janela.
+    m_chrome.setBlockDrag(overButton);
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + height));
 }
 
 } // namespace dfiptv
