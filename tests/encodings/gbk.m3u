@@ -1,0 +1,7 @@
+#EXTM3U
+#EXTINF:-1 tvg-id="c0" group-title="中央新闻",央视综合
+http://exemplo.test/0.m3u8
+#EXTINF:-1 tvg-id="c1" group-title="地方频道",湖南卫视
+http://exemplo.test/1.m3u8
+#EXTINF:-1 tvg-id="c2" group-title="地方频道",北京卫视高清
+http://exemplo.test/2.m3u8

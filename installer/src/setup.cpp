@@ -95,7 +95,7 @@ const Strings kEn = {
     L"Update",
     L"Cancel",
     L"Finish",
-    L"Space required: %s",
+    L"Space required: %s. During setup, about 280 MB.",
     L"Version %s is installed in this folder and will be updated.",
     L"Installing %s",
     L"Preparing the video engine...",
@@ -108,7 +108,7 @@ const Strings kEn = {
     L"Stop the installation?",
     L"Choose where to install DF IPTV Player",
     L"Remove DF IPTV Player from this computer?",
-    L"Also delete your settings, saved sign-in, in-app follows and logs?",
+    L"Also delete your playlists, favorites, settings and logs?",
     L"DF IPTV Player was removed.",
     L"Uninstall DF IPTV Player",
     L"File %s is damaged inside the setup package.",
@@ -125,7 +125,7 @@ const Strings kPt = {
     L"Atualizar",
     L"Cancelar",
     L"Concluir",
-    L"Espaço necessário: %s",
+    L"Espaço necessário: %s. Durante a instalação, cerca de 280 MB.",
     L"A versão %s está instalada nesta pasta e será atualizada.",
     L"Instalando %s",
     L"Preparando o motor de vídeo...",
@@ -138,7 +138,7 @@ const Strings kPt = {
     L"Interromper a instalação?",
     L"Escolha onde instalar o DF IPTV Player",
     L"Remover o DF IPTV Player deste computador?",
-    L"Excluir também suas configurações, login salvo, canais seguidos no programa e registros?",
+    L"Excluir também suas playlists, favoritos, configurações e registros?",
     L"O DF IPTV Player foi removido.",
     L"Desinstalar o DF IPTV Player",
     L"O arquivo %s está danificado dentro do instalador.",
@@ -189,6 +189,10 @@ std::wstring knownFolder(REFKNOWNFOLDERID id) {
     CoTaskMemFree(p);
     return out;
 }
+
+// Disco que o VLC ocupa depois de instalado (DLLs e plugins da lista). Durante a
+// instalação há ainda o zip (~83 MB) e o que sai dele (~149 MB), apagados no fim.
+constexpr uint64_t kVlcInstalled = 42ull * 1024 * 1024;
 
 std::wstring formatSize(uint64_t bytes) {
     wchar_t buf[64];
@@ -360,16 +364,37 @@ bool install(const Package& pkg, const Options& opt, const Progress& prog, std::
         fs::remove(dir, ec);
     };
 
+    std::vector<std::wstring> manifest;
+
+    // The video engine is not in the package: it is fetched from VideoLAN,
+    // verified against its published SHA256, and copied in next to the app. An
+    // update fetches it again when the installed one is older or lacks plugins
+    // this version needs; any other version, even newer, is replaced. Done before touching the app's own files, so a failed
+    // download leaves the older version as it was.
+    if (!vlcRuntimeCurrent(dir)) {
+        std::vector<std::wstring> vlcFiles;
+        const bool pt = (&S() == &kPt);
+        const bool got = installVlcRuntime(dir, pt, prog.report, prog.cancel, vlcFiles, error);
+        for (const auto& rel : vlcFiles) {
+            written.push_back((fs::path(dir) / rel).wstring());
+            manifest.push_back(rel);
+        }
+        if (!got) {   // empty error: cancelled
+            rollback();
+            return false;
+        }
+    }
+
     std::ifstream f(pkg.exePath, std::ios::binary);
     f.seekg((std::streamoff)pkg.entriesAt);
 
     DECOMPRESSOR_HANDLE dec = nullptr;
     if (!CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &dec)) {
         error = L"decompressor unavailable";
+        rollback();
         return false;
     }
 
-    std::vector<std::wstring> manifest;
     std::vector<uint8_t> stored, raw;
     uint64_t doneBytes = 0;
     bool ok = true;
@@ -455,22 +480,6 @@ bool install(const Package& pkg, const Options& opt, const Progress& prog, std::
         return false;
     }
 
-    // The video engine is not in the package: it is fetched from VideoLAN now,
-    // verified against its published SHA256, and copied in next to the app.
-    if (!fs::exists(fs::path(dir) / L"libvlc.dll")) {
-        std::vector<std::wstring> vlcFiles;
-        const bool pt = (&S() == &kPt);
-        if (!installVlcRuntime(dir, pt, prog.report, prog.cancel, vlcFiles, error)) {
-            if (error.empty()) error.clear();   // cancelled: no message
-            rollback();
-            return false;
-        }
-        for (const auto& rel : vlcFiles) {
-            written.push_back((fs::path(dir) / rel).wstring());
-            manifest.push_back(rel);
-        }
-    }
-
     // Uninstaller: this stub without the payload.
     {
         std::ifstream self(pkg.exePath, std::ios::binary);
@@ -505,8 +514,11 @@ bool install(const Package& pkg, const Options& opt, const Progress& prog, std::
     const std::wstring cacheGen = dir + L"\\vlc-cache-gen.exe";
     if (fs::exists(cacheGen)) {
         if (prog.report) prog.report(1.0, S().preparing);
-        runHidden(cacheGen, L"\"" + dir + L"\\plugins\"", 60000);
+        runHidden(cacheGen, L"\"" + dir + L"\\plugins\"", 180000);
     }
+
+    // Versions fetched by the in-app libVLC updater of 1.4.0, which is gone.
+    fs::remove_all(fs::path(dir) / L"vlc-update", ec);
 
     if (prog.report) prog.report(1.0, S().shortcuts);
     const std::wstring exe = dir + L"\\" + kAppExe;
@@ -550,7 +562,7 @@ bool install(const Package& pkg, const Options& opt, const Progress& prog, std::
         setStr(L"InstallLocation", dir);
         setStr(L"UninstallString", uninst);
         setStr(L"QuietUninstallString", uninst + L" /S");
-        setDword(L"EstimatedSize", (DWORD)(pkg.totalRaw / 1024));
+        setDword(L"EstimatedSize", (DWORD)((pkg.totalRaw + kVlcInstalled) / 1024));
         setDword(L"NoModify", 1);
         setDword(L"NoRepair", 1);
         RegCloseKey(key);
@@ -594,6 +606,7 @@ int uninstall(bool silent) {
     list.close();
     fs::remove(fs::path(dir) / kManifest, ec);
     fs::remove(fs::path(dir) / L"plugins" / L"plugins.dat", ec);   // written by vlc-cache-gen, not in the manifest
+    fs::remove_all(fs::path(dir) / L"vlc-update", ec);   // from the libVLC updater of 1.4.0
     std::vector<fs::path> ordered(dirs.begin(), dirs.end());
     std::sort(ordered.begin(), ordered.end(),
               [](const fs::path& a, const fs::path& b) { return a.wstring().size() > b.wstring().size(); });
@@ -608,6 +621,9 @@ int uninstall(bool silent) {
         const fs::path data = fs::path(knownFolder(FOLDERID_LocalAppData)) / kAppFolder;
         if (data.filename() == kAppFolder) fs::remove_all(data, ec);
     }
+
+    // Before starting cmd: it waits only 2 s, and this exe must be gone by then.
+    if (!silent) MessageBoxW(nullptr, S().uninstalled, S().uninstallTitle, MB_OK | MB_ICONINFORMATION);
 
     // A running exe cannot delete itself: hand that to cmd once we exit.
     std::wstring cmd = L"cmd.exe /c ping 127.0.0.1 -n 3 >nul & del /f /q \"" + selfPath() +
@@ -624,7 +640,6 @@ int uninstall(bool silent) {
         CloseHandle(pi.hProcess);
     }
 
-    if (!silent) MessageBoxW(nullptr, S().uninstalled, S().uninstallTitle, MB_OK | MB_ICONINFORMATION);
     return 0;
 }
 
@@ -674,7 +689,7 @@ std::wstring dirFromEdit() {
 }
 
 void refreshInfo() {
-    std::wstring info = fmt(S().space, formatSize(g.pkg.totalRaw));
+    std::wstring info = fmt(S().space, formatSize(g.pkg.totalRaw + kVlcInstalled));
     const std::wstring dir = dirFromEdit();
     const std::wstring prevDir = regString(HKEY_CURRENT_USER, kUninstKey, L"InstallLocation");
     const bool isUpgrade = !dir.empty() && _wcsicmp(dir.c_str(), prevDir.c_str()) == 0;

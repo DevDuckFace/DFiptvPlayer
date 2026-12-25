@@ -1,0 +1,7 @@
+#EXTM3U
+#EXTINF:-1 tvg-id="c0" group-title="Новости",Россия 24
+http://exemplo.test/0.m3u8
+#EXTINF:-1 tvg-id="c1" group-title="Кино",Первый канал
+http://exemplo.test/1.m3u8
+#EXTINF:-1 tvg-id="c2" group-title="Детские",Карусель
+http://exemplo.test/2.m3u8

@@ -1,7 +1,9 @@
-# Lista branca dos plugins da libVLC 3.0.21 usados pelo DFiptvPlayer.
+# Lista branca dos plugins da libVLC (testada na 3.0.21 e na 3.0.24) usados pelo DFiptvPlayer.
 # Uma entrada por linha, relativa a plugins\ (barras "/" ou "\" tanto faz).
 # Usada por: CMake (build de desenvolvimento) e installer/src/VlcRuntime.cpp
 # (instalação: só estes arquivos saem do zip oficial). Linhas com # são comentário.
+# "?" na frente = opcional: vai junto se o pacote tiver; se a versão nova do VLC
+# não o trouxer, tudo segue sem ele. Sem "?", a falta reprova a versão.
 # Mudou a lista? Rode os testes de formato: tests/player/README.txt (PluginCheck).
 
 # --- access: rede e arquivos ---------------------------------------------
@@ -11,15 +13,17 @@ access/libtcp_plugin.dll           # socket TCP base
 access/libudp_plugin.dll           # UDP
 access/librtp_plugin.dll           # RTP
 access/liblive555_plugin.dll       # RTSP
-access/libaccess_realrtsp_plugin.dll  # RTSP alternativo (Real)
+?access/libaccess_realrtsp_plugin.dll  # RTSP alternativo (Real)
 access/libsdp_plugin.dll           # SDP (RTSP/RTP)
 access/libfilesystem_plugin.dll    # arquivos locais
-# RTMP: nao existe plugin RTMP (avio) neste pacote 3.0.21; ver ARQUITETURA.md.
+access/libimem_plugin.dll        # midia em memoria: miniaturas decodificam bytes baixados pelo app
+# RTMP: nao existe plugin RTMP (avio) nos pacotes 3.0.21 e 3.0.24; ver ARQUITETURA.md.
 
 # --- stream_filter: cache de rede (HLS/DASH/HTTP) -------------------------
 stream_filter/libcache_read_plugin.dll
 stream_filter/libcache_block_plugin.dll
 stream_filter/libprefetch_plugin.dll
+stream_filter/libinflate_plugin.dll   # playlists em gzip; sem ele canais com legenda (Pluto) ficam pretos
 
 # --- demux -----------------------------------------------------------------
 demux/libadaptive_plugin.dll       # HLS e MPEG-DASH
@@ -36,10 +40,12 @@ demux/libmpgv_plugin.dll           # MPEG video
 
 # --- codec -----------------------------------------------------------------
 codec/libavcodec_plugin.dll        # FFmpeg (video e audio)
+codec/libd3d11va_plugin.dll        # decodificacao por hardware (D3D11); sem ele tudo vai para a CPU
+codec/libdxva2_plugin.dll          # idem, via D3D9
 codec/libfaad_plugin.dll           # AAC
 codec/libmpg123_plugin.dll         # MP3
-codec/liba52_plugin.dll            # AC-3
-codec/libdca_plugin.dll            # DTS
+?codec/liba52_plugin.dll            # AC-3
+?codec/libdca_plugin.dll            # DTS
 codec/liblpcm_plugin.dll           # LPCM
 codec/libflac_plugin.dll           # FLAC
 codec/libopus_plugin.dll           # Opus
@@ -69,6 +75,11 @@ audio_output/libmmdevice_plugin.dll      # Windows Audio (MMDevice)
 audio_output/libdirectsound_plugin.dll   # DirectSound
 audio_output/libwasapi_plugin.dll        # WASAPI
 audio_filter/libaudio_format_plugin.dll  # conversor de formato de audio
+audio_filter/libspeex_resampler_plugin.dll   # muda a taxa; sem resampler, som de 44,1 kHz fica MUDO em placa de 48 kHz
+audio_filter/libugly_resampler_plugin.dll    # reserva do anterior
+audio_filter/libtrivial_channel_mixer_plugin.dll  # troca de canais simples
+audio_filter/libsimple_channel_mixer_plugin.dll   # 5.1/7.1 -> estereo
+audio_filter/libscaletempo_plugin.dll        # o VLC sempre pede ao abrir o som
 audio_mixer/libfloat_mixer_plugin.dll
 audio_mixer/libinteger_mixer_plugin.dll
 
@@ -80,6 +91,7 @@ video_output/libgl_plugin.dll
 video_output/libwgl_plugin.dll
 video_output/libglwin32_plugin.dll
 video_output/libvmem_plugin.dll          # saida em memoria (miniaturas/sem janela)
+video_output/libwinhibit_plugin.dll      # nao deixa a tela apagar enquanto um video toca
 d3d11/libdirect3d11_filters_plugin.dll
 d3d9/libdirect3d9_filters_plugin.dll
 video_chroma/libchain_plugin.dll

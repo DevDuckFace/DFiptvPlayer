@@ -2,7 +2,7 @@
 rem ===========================================================================
 rem  DFiptvPlayer - build, test and installer in one script.
 rem
-rem    build.bat          configure + build Release, run tests, make dist\ setup
+rem    build.bat          clean + configure + build Release, run tests, make dist\ setup
 rem
 rem  Result: dist\DFiptvPlayer-<versao>-setup.exe  (the installer, a few MB;
 rem  it downloads libVLC from VideoLAN during setup and checks its SHA256).
@@ -44,6 +44,19 @@ where cmake >nul 2>&1 || (echo [ERRO] cmake nao esta no PATH & exit /b 1)
 set "GEN=Ninja"
 where ninja >nul 2>&1 || set "GEN=Visual Studio 17 2022"
 
+rem --- comeca do zero: apaga tudo em build\ menos as fontes baixadas (_deps) ---
+rem Objetos velhos ja causaram defeito. _deps\*-build tem objetos do GLFW.
+if exist "%BUILD%" (
+    for /d %%D in ("%BUILD%\*") do if /i not "%%~nxD"=="_deps" rmdir /s /q "%%D"
+    del /q "%BUILD%\*" >nul 2>&1
+    for /d %%D in ("%BUILD%\_deps\*-build") do rmdir /s /q "%%D"
+)
+set "LEFT="
+for /d %%D in ("%BUILD%\*") do if /i not "%%~nxD"=="_deps" set "LEFT=%%D"
+for %%F in ("%BUILD%\*") do set "LEFT=%%F"
+for /d %%D in ("%BUILD%\_deps\*-build") do set "LEFT=%%D"
+if defined LEFT (echo [ERRO] nao consegui limpar "%LEFT%". Feche o app ou outro build e tente de novo & exit /b 1)
+
 echo.
 echo === Configurando (Release, %GEN%) ===
 if "%GEN%"=="Ninja" (
@@ -58,22 +71,25 @@ echo === Compilando ===
 cmake --build "%BUILD%" --config Release --target DFiptvPlayer dfiptv-pack dfiptv-setup
 if errorlevel 1 (echo [ERRO] compilacao falhou & exit /b 1)
 
-rem --- testes (parser + storage) -------------------------------------------
+rem --- testes (parser + storage + checker) -------------------------------------------
 echo.
 echo === Testes ===
 if not exist "%BUILD%\tests" mkdir "%BUILD%\tests"
 pushd "%BUILD%\tests"
-cl /nologo /std:c++20 /EHsc /utf-8 /W3 /D UNICODE /D _UNICODE /D NOMINMAX /D WIN32_LEAN_AND_MEAN ^
+cl /nologo /c /MP /O2 /std:c++20 /EHsc /utf-8 /W3 /D UNICODE /D _UNICODE /D NOMINMAX /D WIN32_LEAN_AND_MEAN /D _CRT_SECURE_NO_WARNINGS ^
    /I "%ROOT%src" /I "%BUILD%\_deps\nlohmann_json-src\include" ^
-   "%ROOT%tests\test_parser_storage.cpp" "%ROOT%src\parser\M3uParser.cpp" "%ROOT%src\storage\Storage.cpp" ^
-   "%ROOT%src\core\Util.cpp" "%ROOT%src\core\Log.cpp" "%ROOT%src\core\Http.cpp" ^
-   /Fe:test_parser_storage.exe ^
-   /link winhttp.lib shell32.lib ole32.lib oleaut32.lib shlwapi.lib user32.lib advapi32.lib ws2_32.lib
+   "%ROOT%tests\test_parser_storage.cpp" "%ROOT%tests\test_checker.cpp" ^
+   "%ROOT%src\parser\M3uParser.cpp" "%ROOT%src\storage\Storage.cpp" "%ROOT%src\checker\ChannelChecker.cpp" ^
+   "%ROOT%src\core\Util.cpp" "%ROOT%src\core\Log.cpp" "%ROOT%src\core\Http.cpp"
 if errorlevel 1 (popd & echo [ERRO] testes nao compilaram & exit /b 1)
-call ".\test_parser_storage.exe"
-set "TESTRC=%errorlevel%"
+for %%T in (test_parser_storage test_checker) do (
+    link /nologo /OUT:%%T.exe %%T.obj M3uParser.obj Storage.obj ChannelChecker.obj Util.obj Log.obj Http.obj ^
+         winhttp.lib shell32.lib ole32.lib oleaut32.lib shlwapi.lib user32.lib advapi32.lib ws2_32.lib psapi.lib
+    if errorlevel 1 (popd & echo [ERRO] %%T nao linkou & exit /b 1)
+    rem "||" tambem pega codigo negativo (crash); "if errorlevel 1" nao.
+    ".\%%T.exe" || (popd & echo [ERRO] %%T falhou & exit /b 1)
+)
 popd
-if not "%TESTRC%"=="0" (echo [ERRO] testes falharam & exit /b 1)
 
 rem --- staging: only what the installer packs --------------------------------
 rem The libVLC runtime is NOT staged: setup downloads it from VideoLAN.

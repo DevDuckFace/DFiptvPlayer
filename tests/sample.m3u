@@ -1,0 +1,16 @@
+#EXTM3U
+#EXTINF:-1 tvg-id="globo.br" tvg-name="Globo" tvg-logo="http://logos/globo.png" group-title="Abertos",Globo HD
+http://example.com/globo/index.m3u8
+#EXTINF:-1 tvg-id="sbt.br" group-title="Abertos",SBT, o canal
+#EXTVLCOPT:http-user-agent=VLCTest/1.0
+#EXTVLCOPT:http-referrer=https://example.com/
+http://example.com/sbt/live.ts
+#EXTINF:-1 group-title="Esportes" radio="true",Rádio Esporte FM
+http://example.com/radio/esporte
+#EXTINF:-1 group-title="Música",Rádio Jazz
+https://example.com/jazz/stream.aac
+#EXTGRP:Filmes
+#EXTINF:-1 tvg-name="Filme X",
+rtsp://example.com/filme.mp4
+#EXTINF:-1 group-title="Notícias",UDP Notícias
+udp://@239.1.1.1:1234

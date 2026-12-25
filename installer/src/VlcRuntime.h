@@ -1,13 +1,12 @@
 #pragma once
-// Baixa o libVLC oficial durante a instalação (não vai dentro do setup).
+// Baixa a libVLC oficial durante a instalação (não vai dentro do setup).
 //
-//   1. baixa https://get.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.zip
-//      (WinHTTP, com progresso, 3 tentativas e cancelamento);
-//   2. confere o SHA256 fixo abaixo (o publicado pela VideoLAN);
+//   1. baixa o zip oficial de download.videolan.org (HTTPS, 3 tentativas);
+//   2. confere o SHA256 fixo gerado pelo CMake (VlcVersion.h);
 //   3. extrai com tar.exe (já vem no Windows 10 1803+) numa pasta temporária;
-//   4. copia libvlc.dll, libvlccore.dll, vlc-cache-gen.exe e plugins\ para a
-//      pasta de instalação e devolve a lista de arquivos copiados.
+//   4. copia as DLLs e os plugins da lista branca para a pasta de instalação.
 //
+// O download e a extração ficam em VlcPackage.
 // O plugins.dat é gerado depois, por setup.cpp, com vlc-cache-gen.exe.
 
 #include <atomic>
@@ -17,13 +16,9 @@
 
 namespace dfiptv::setup {
 
-// Versão e hash do pacote oficial. Para atualizar o libVLC, troque os três
-// valores juntos (URL, SHA256 do arquivo .sha256 publicado ao lado do zip).
-inline constexpr const wchar_t* kVlcVersion = L"3.0.21";
-inline constexpr const wchar_t* kVlcHost    = L"get.videolan.org";
-inline constexpr const wchar_t* kVlcPath    = L"/vlc/3.0.21/win64/vlc-3.0.21-win64.zip";
-inline constexpr const char*    kVlcSha256  = "a0b7ec02b50adf6417eed014fb8df50af39690505a4225b85b3dc2ed17d14843";
-inline constexpr unsigned long long kVlcSizeHint = 77665682ull;   // só para a barra, se faltar Content-Length
+// true se a libVLC em `dir` tem exatamente a versão deste instalador e
+// todos os arquivos necessários. Senão o setup chama installVlcRuntime.
+bool vlcRuntimeCurrent(const std::wstring& dir);
 
 // `pt`: mensagens em português. `installed` recebe os caminhos relativos à
 // pasta de instalação (para o rollback e o manifesto do desinstalador).

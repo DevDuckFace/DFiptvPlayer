@@ -1,7 +1,7 @@
 ﻿cmake_minimum_required(VERSION 3.21)
 
 project(DFiptvPlayer
-        VERSION 1.3.0
+        VERSION 1.5.0
         DESCRIPTION "IPTV playlist player (M3U/M3U8) with multi-window VLC playback"
         LANGUAGES C CXX)
 
@@ -63,11 +63,20 @@ FetchContent_Declare(imgui
 # The official win64 build ships the SDK (headers + import libs) alongside the
 # runtime DLLs and codec plugins, so one download covers build and runtime.
 # libVLC is LGPL: we link against it dynamically and ship it unmodified.
-set(DFIPTV_VLC_VERSION "3.0.21" CACHE STRING "libVLC version to bundle")
+# To update: change these four values together. The app, the installer and
+# their checks all derive from here (generated/VlcVersion.h). Not cache
+# variables, so an old build folder cannot keep the previous version.
+# WARNING: the player has a fix made for this exact VLC version. Changing it
+# means reviewing that fix first (ARQUITETURA.md, "Versão fixa da libVLC").
+set(DFIPTV_VLC_VERSION    "3.0.24")
+set(DFIPTV_VLC_7Z_SHA256  "1ed59c09152e78aff84663fa76efab26057716576db74332858810e5ef54ae1f")   # SDK, used by this build
+set(DFIPTV_VLC_ZIP_SHA256 "fcf30850371ad10c9373cc4f0f4501e7dee49e3e9ae9f20c72fb2661a1ca6323")   # runtime, downloaded by setup
+set(DFIPTV_VLC_ZIP_SIZE   82765861)
 # Note: the .7z package is the one that carries sdk/include and sdk/lib; the
 # .zip of the same version ships only the portable player.
 FetchContent_Declare(vlc
     URL      https://download.videolan.org/pub/videolan/vlc/${DFIPTV_VLC_VERSION}/win64/vlc-${DFIPTV_VLC_VERSION}-win64.7z
+    URL_HASH SHA256=${DFIPTV_VLC_7Z_SHA256}
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 
 FetchContent_MakeAvailable(glfw nlohmann_json imgui)
@@ -91,12 +100,40 @@ get_filename_component(VLC_RUNTIME_DIR "${VLC_SDK_LIB_DIR}/../.." ABSOLUTE)
 if(NOT EXISTS "${VLC_RUNTIME_DIR}/libvlc.dll")
     message(FATAL_ERROR "libvlc.dll not found under ${VLC_RUNTIME_DIR}")
 endif()
+# An old cache may still point to another version: stop instead of building with it.
+file(STRINGS "${VLC_INCLUDE_DIR}/vlc/libvlc_version.h" _sdk REGEX "define LIBVLC_VERSION_(MAJOR|MINOR|REVISION) ")
+string(REGEX MATCHALL "[0-9]+" _sdk "${_sdk}")
+list(JOIN _sdk "." _sdk)
+if(NOT _sdk STREQUAL DFIPTV_VLC_VERSION)
+    message(FATAL_ERROR "libVLC ${_sdk} found in ${VLC_RUNTIME_DIR}, expected ${DFIPTV_VLC_VERSION}. Delete CMakeCache.txt.")
+endif()
 message(STATUS "libVLC runtime: ${VLC_RUNTIME_DIR}")
+
+# The SDK's libvlc.lib comes from MinGW, a format that /DELAYLOAD silently
+# ignores (LNK4199), so build a native import library from the
+# functions libvlc.dll exports.
+set(VLC_IMPLIB "${CMAKE_BINARY_DIR}/generated/libvlc.lib")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
+execute_process(
+    COMMAND "${CMAKE_LINKER}" /dump /nologo /exports "${VLC_RUNTIME_DIR}/libvlc.dll"
+    OUTPUT_VARIABLE _exports RESULT_VARIABLE _dump_result)
+string(REGEX MATCHALL "libvlc_[A-Za-z0-9_]+" _exports "${_exports}")
+if(NOT _dump_result EQUAL 0 OR NOT _exports)
+    message(FATAL_ERROR "could not list the functions of libvlc.dll")
+endif()
+list(JOIN _exports "\n" _exports)
+file(WRITE "${CMAKE_BINARY_DIR}/generated/libvlc.def" "LIBRARY libvlc.dll\nEXPORTS\n${_exports}\n")
+execute_process(
+    COMMAND "${CMAKE_AR}" /nologo /machine:x64 /name:libvlc.dll "/def:${CMAKE_BINARY_DIR}/generated/libvlc.def" "/out:${VLC_IMPLIB}"
+    RESULT_VARIABLE _implib_result OUTPUT_QUIET)
+if(NOT _implib_result EQUAL 0)
+    message(FATAL_ERROR "could not create ${VLC_IMPLIB}")
+endif()
 
 add_library(libvlc SHARED IMPORTED)
 set_target_properties(libvlc PROPERTIES
     IMPORTED_LOCATION             "${VLC_RUNTIME_DIR}/libvlc.dll"
-    IMPORTED_IMPLIB               "${VLC_LIBRARY}"
+    IMPORTED_IMPLIB               "${VLC_IMPLIB}"
     INTERFACE_INCLUDE_DIRECTORIES "${VLC_INCLUDE_DIR}")
 
 add_library(imgui STATIC
@@ -122,18 +159,23 @@ set(DFIPTV_SOURCES
     src/main.cpp
     src/app/App.cpp
     src/app/WindowChrome.cpp
+    src/core/I18n.cpp
     src/core/Log.cpp
     src/core/Util.cpp
     src/core/Http.cpp
     src/parser/M3uParser.cpp
     src/storage/Storage.cpp
+    src/checker/ChannelChecker.cpp
+    src/core/VlcLoader.cpp
     src/player/VlcPlayer.cpp
+    src/player/VlcWaitFix.cpp
     src/player/VideoSurface.cpp
     src/player/PlaybackQueue.cpp
     src/player/MultiPlayer.cpp
     src/player/ThumbnailService.cpp
     src/ui/Theme.cpp
     src/ui/Fonts.cpp
+    src/ui/ScriptText.cpp
     src/ui/TextureCache.cpp
     src/ui/MainView.cpp
     src/ui/PlaylistPanel.cpp
@@ -141,9 +183,17 @@ set(DFIPTV_SOURCES
     src/ui/FavoritesView.cpp
     src/ui/CellOverlay.cpp)
 
+# The version lives only in project() above. The .rc files and the manifests of
+# the app and the installer get it from these generated files.
+set(DFIPTV_GEN_DIR ${CMAKE_BINARY_DIR}/generated)
+configure_file(res/Version.h.in         ${DFIPTV_GEN_DIR}/Version.h @ONLY)
+configure_file(vlc/VlcVersion.h.in     ${DFIPTV_GEN_DIR}/VlcVersion.h @ONLY)
+configure_file(res/app.manifest         ${DFIPTV_GEN_DIR}/app.gen.manifest @ONLY)
+configure_file(installer/setup.manifest ${DFIPTV_GEN_DIR}/setup.gen.manifest @ONLY)
+
 add_executable(DFiptvPlayer WIN32 ${DFIPTV_SOURCES} res/app.rc)
 
-target_include_directories(DFiptvPlayer PRIVATE src)
+target_include_directories(DFiptvPlayer PRIVATE src ${DFIPTV_GEN_DIR})
 # Release com sÃ­mbolos (PDB) para que um crash do usuÃ¡rio tenha pilha legÃ­vel.
 target_compile_options(DFiptvPlayer PRIVATE $<$<CONFIG:Release>:/Zi>)
 target_link_options(DFiptvPlayer PRIVATE $<$<CONFIG:Release>:/DEBUG>)
@@ -176,6 +226,9 @@ if(MSVC)
     # /MANIFEST:NO because res/app.rc already embeds our own manifest; letting
     # the linker generate a second one is a duplicate-resource error.
     target_link_options(DFiptvPlayer PRIVATE /ENTRY:mainCRTStartup /MANIFEST:NO)
+    # src/core/VlcLoader loads libvlc.dll by full path before its first use.
+    target_link_options(DFiptvPlayer PRIVATE /DELAYLOAD:libvlc.dll)
+    target_link_libraries(DFiptvPlayer PRIVATE delayimp)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -192,24 +245,30 @@ add_custom_command(TARGET DFiptvPlayer POST_BUILD
 set(DFIPTV_VLC_PLUGIN_LIST ${CMAKE_SOURCE_DIR}/vlc/plugins.txt)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${DFIPTV_VLC_PLUGIN_LIST})
 file(STRINGS ${DFIPTV_VLC_PLUGIN_LIST} DFIPTV_VLC_RAW)
-set(DFIPTV_VLC_PLUGINS "")
+set(DFIPTV_VLC_PLUGINS "")   # those this VLC version has, copied for development builds
+set(_plugin_rows "")
 foreach(line IN LISTS DFIPTV_VLC_RAW)
     string(REGEX REPLACE "#.*$" "" line "${line}")
     string(STRIP "${line}" line)
     if(line MATCHES "\\.dll$")
         string(REPLACE "\\" "/" line "${line}")
-        list(APPEND DFIPTV_VLC_PLUGINS "${line}")
+        set(_optional false)
+        if(line MATCHES "^\\?")   # "?" = optional: VLC may drop it in a newer version
+            set(_optional true)
+            string(SUBSTRING "${line}" 1 -1 line)
+        endif()
+        string(APPEND _plugin_rows "    {\"${line}\", ${_optional}},\n")
+        if(EXISTS "${VLC_RUNTIME_DIR}/plugins/${line}")
+            list(APPEND DFIPTV_VLC_PLUGINS "${line}")
+        elseif(NOT _optional)
+            message(FATAL_ERROR "vlc/plugins.txt: VLC ${DFIPTV_VLC_VERSION} has no ${line}")
+        endif()
     endif()
 endforeach()
 list(LENGTH DFIPTV_VLC_PLUGINS DFIPTV_VLC_PLUGIN_COUNT)
 message(STATUS "libVLC plugin whitelist: ${DFIPTV_VLC_PLUGIN_COUNT} plugins")
 
-set(DFIPTV_GEN_DIR ${CMAKE_BINARY_DIR}/generated)
-set(_hdr "// Generated by CMake from vlc/plugins.txt. Do not edit.\n#pragma once\nnamespace dfiptv::setup {\ninline constexpr const char* kVlcPlugins[] = {\n")
-foreach(p ${DFIPTV_VLC_PLUGINS})
-    string(APPEND _hdr "    \"${p}\",\n")
-endforeach()
-string(APPEND _hdr "};\n} // namespace dfiptv::setup\n")
+set(_hdr "// Generated by CMake from vlc/plugins.txt. Do not edit.\n#pragma once\nnamespace dfiptv::setup {\nstruct VlcPlugin { const char* path; bool optional; };\ninline constexpr VlcPlugin kVlcPlugins[] = {\n${_plugin_rows}};\n} // namespace dfiptv::setup\n")
 file(WRITE ${DFIPTV_GEN_DIR}/VlcPlugins.h "${_hdr}")
 
 # libVLC needs its two DLLs next to the exe and its whitelisted plugins in ./plugins.
@@ -272,9 +331,10 @@ include(CPack)
 add_executable(dfiptv-pack installer/src/pack.cpp)
 target_link_libraries(dfiptv-pack PRIVATE Cabinet)
 
-add_executable(dfiptv-setup WIN32 installer/src/setup.cpp installer/src/VlcRuntime.cpp installer/setup.rc)
+add_executable(dfiptv-setup WIN32 installer/src/setup.cpp installer/src/VlcRuntime.cpp
+    installer/src/VlcPackage.cpp installer/setup.rc)
 target_link_libraries(dfiptv-setup PRIVATE Cabinet comctl32 shell32 ole32 uuid advapi32 winhttp bcrypt)
-target_include_directories(dfiptv-setup PRIVATE ${DFIPTV_GEN_DIR})
+target_include_directories(dfiptv-setup PRIVATE src ${DFIPTV_GEN_DIR})
 
 foreach(tool dfiptv-pack dfiptv-setup)
     target_compile_definitions(${tool} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
