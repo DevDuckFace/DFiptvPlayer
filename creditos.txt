@@ -1,0 +1,156 @@
+﻿CRÉDITOS DO VÍDEO DE DEMONSTRAÇÃO DO DF IPTV PLAYER
+
+----------------------------------------------------------------------
+TEXTO PRONTO PARA A DESCRIÇÃO NO GITHUB (copie daqui até a próxima linha)
+----------------------------------------------------------------------
+Demonstração do DF IPTV Player com 20 vídeos de licença livre tocando ao mesmo tempo. As telas são do programa real; os trechos foram cortados e a abertura dos canais está acelerada.
+
+**Créditos das imagens**
+
+- Filmes: *Big Buck Bunny*, *Sintel* e *Tears of Steel*, © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/); *Caminandes: Llamigos*, *Glass Half* e *Spring*, © Blender Studio, CC BY ([video.blender.org](https://video.blender.org)). Exibidos em trechos, dentro da tela do programa.
+- Espaço: NASA, NASA/JPL, NASA/Sam Lott e NASA/Liam Yanulis.
+- Natureza: National Park Service (EUA), domínio público.
+- Oceano: NOAA Ocean Exploration, domínio público.
+
+Trilha original. Blender, NASA, NOAA e National Park Service não patrocinam nem endossam este programa.
+----------------------------------------------------------------------
+
+LISTA COMPLETA
+
+FILMES ABERTOS
+Alterações: usados em trechos curtos, sem som, reduzidos dentro da tela do programa.
+
+Big Buck Bunny
+  Autor: Blender Foundation
+  Licença: CC BY 3.0 (Creative Commons Atribuição)
+  Vídeo: https://video.blender.org/w/dmhvQNzwBnrWy1iYzVv5g7
+  Licença conferida em: https://peach.blender.org/about/
+
+Caminandes: Llamigos
+  Autor: Blender Studio (Blender Institute)
+  Licença: CC BY (Creative Commons Atribuição)
+  Vídeo: https://video.blender.org/w/5ruRYckTcQMTMQvyqMnVsr
+  Licença conferida em: https://video.blender.org/w/5ruRYckTcQMTMQvyqMnVsr
+
+Glass Half
+  Autor: Blender Studio (Blender Institute)
+  Licença: CC BY (Creative Commons Atribuição)
+  Vídeo: https://video.blender.org/w/dnayqfMS4PAE9pSZ3kyVUb
+  Licença conferida em: https://video.blender.org/w/dnayqfMS4PAE9pSZ3kyVUb
+
+Tears of Steel
+  Autor: Blender Foundation
+  Licença: CC BY 3.0 (Creative Commons Atribuição)
+  Vídeo: https://video.blender.org/w/hs1zJY8mdr3iH2JNmxpeGV
+  Licença conferida em: https://mango.blender.org/about/
+
+Spring
+  Autor: Blender Studio (Blender Animation Studio)
+  Licença: CC BY (Creative Commons Atribuição)
+  Vídeo: https://video.blender.org/w/8B5QmoLSS3mWJ4fmZZu3Ye
+  Licença conferida em: https://video.blender.org/w/8B5QmoLSS3mWJ4fmZZu3Ye
+
+Sintel
+  Autor: Blender Foundation
+  Licença: CC BY 3.0 (Creative Commons Atribuição)
+  Vídeo: https://video.blender.org/w/2PcJe5aZqozRvH7MJ8BTmC
+  Licença conferida em: https://durian.blender.org/sharing/
+
+ESPAÇO
+Regras de uso: https://www.nasa.gov/nasa-brand-center/images-and-media/
+
+Lançamento da Artemis II
+  Título original: Artemis II launch Causeway Slow-motion
+  Autor: NASA/Sam Lott
+  Licença: material da NASA, em geral sem direito autoral
+  Página: https://images.nasa.gov/details/KSC%20ART%20II%20Cause%20Way%20Launch%20low%20angle
+
+Helicóptero em Marte (animação)
+  Título original: Mars Helicopter Animation
+  Autor: NASA/JPL
+  Licença: material da NASA, em geral sem direito autoral
+  Página: https://images.nasa.gov/details/JPL-20200429-TECHf-0002-Mars%20Helicopter%20Animation
+
+Orion rumo à Lua (animação)
+  Título original: Orion Artemis-I animation b-roll
+  Autor: NASA/Liam Yanulis
+  Licença: material da NASA, em geral sem direito autoral
+  Página: https://images.nasa.gov/details/Orion_Artemis-I_b-roll_9_2021_FS
+
+Teste do motor RS-25
+  Título original: RS-25 Engine Test - 2018-10-31 - 4K Full Duration
+  Autor: NASA (Stennis Space Center)
+  Licença: material da NASA, em geral sem direito autoral
+  Página: https://images.nasa.gov/details/2018-10-31%20-%20RS-25%20Engine%20Test%20-%204K%20Full%20Duration
+
+Terra vista da Estação
+  Título original: Earth from Space in 4K - Expedition 65 Edition
+  Autor: NASA (Johnson Space Center)
+  Licença: material da NASA, em geral sem direito autoral
+  Página: https://images.nasa.gov/details/jsc2022m000172_Earth_in_4K_Expedition_65_Edition
+
+NATUREZA
+Cada página diz que os vídeos são de domínio público e que não podem
+sugerir apoio do National Park Service.
+
+Pôr do sol no Grand Canyon
+  Título original: B-roll Video: North Rim Timelapse
+  Autor: National Park Service (EUA), Grand Canyon National Park
+  Licença: domínio público
+  Página: https://www.nps.gov/grca/learn/photosmultimedia/b-roll_hd23.htm
+
+Trem a vapor
+  Título original: B-roll Video: Grand Canyon Railroad
+  Autor: National Park Service (EUA), Grand Canyon National Park
+  Licença: domínio público
+  Página: https://www.nps.gov/grca/learn/photosmultimedia/b-roll_hd29.htm
+
+Bisões no Grand Canyon
+  Título original: B-roll Video: Animals at Grand Canyon
+  Autor: National Park Service (EUA), Grand Canyon National Park
+  Licença: domínio público
+  Página: https://www.nps.gov/grca/learn/photosmultimedia/b-roll_hd20.htm
+
+Caiaques no Rio Colorado
+  Título original: B-roll Video: Aerial with Boats on River
+  Autor: National Park Service (EUA), Grand Canyon National Park
+  Licença: domínio público
+  Página: https://www.nps.gov/grca/learn/photosmultimedia/b-roll_hd19.htm
+
+Nuvens sobre o cânion
+  Título original: B-roll Video: Time-lapse: South Rim Winter
+  Autor: National Park Service (EUA), Grand Canyon National Park
+  Licença: domínio público
+  Página: https://www.nps.gov/grca/learn/photosmultimedia/b-roll_hd02.htm
+
+Corredeiras do Colorado
+  Título original: B-roll Video: Colorado River Rapids
+  Autor: National Park Service (EUA), Grand Canyon National Park
+  Licença: domínio público
+  Página: https://www.nps.gov/grca/learn/photosmultimedia/b-roll_hd12.htm
+
+Cachoeira Deer Creek
+  Título original: B-roll Video: Deer Creek Falls
+  Autor: National Park Service (EUA), Grand Canyon National Park
+  Licença: domínio público
+  Página: https://www.nps.gov/grca/learn/photosmultimedia/b-roll_hd14.htm
+
+OCEANO
+Regras de uso (domínio público, salvo indicação contrária): https://oceanexplorer.noaa.gov/faqs/
+
+Jardim de corais
+  Título original: Coral Garden
+  Autor: NOAA Ocean Exploration
+  Licença: domínio público
+  Página: https://oceanexplorer.noaa.gov/multimedia/okeanos-explorations-ex1907-dailyupdates-coral-garden-coral-garden/
+
+Coral a 5.400 metros
+  Título original: Very Tall Bamboo Coral
+  Autor: NOAA Ocean Exploration
+  Licença: domínio público
+  Página: https://oceanexplorer.noaa.gov/multimedia/very-tall-bamboo-coral/
+
+TRILHA SONORA
+Original, criada para este vídeo. Não usa música nem gravação de terceiros.
+
+Licenças conferidas nas páginas de origem em 25/12/2026.
