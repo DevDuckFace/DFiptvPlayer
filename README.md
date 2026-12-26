@@ -3,7 +3,9 @@
 Player IPTV para Windows 10 e 11 (64 bits). Versão 1.5.0.
 
 - **Playlists:** várias listas M3U/M3U8, por endereço ou arquivo, de TV ou rádio, separadas por categoria.
-- **Vários canais ao mesmo tempo**, lado a lado, com miniaturas e favoritos.
+- **Vários canais ao mesmo tempo**, lado a lado, com miniaturas e favoritos. O selecionado tem contorno vermelho e é o que tem som.
+- **Uma barra só, embaixo dos vídeos:** volume, mudo, recarregar, tela cheia e fechar. O volume vale para todos os
+  canais e fica guardado. Em tela cheia a barra aparece quando o mouse se mexe.
 - **Checar playlist:** testa os canais e tira da lista os que estão fora do ar. Quem voltar ao ar volta
   para a lista na próxima checagem. Se a internet cair durante a checagem, nada é tirado.
 - **Nove idiomas:** português, inglês, espanhol, francês, alemão, italiano, turco, russo e chinês.

@@ -180,8 +180,7 @@ set(DFIPTV_SOURCES
     src/ui/MainView.cpp
     src/ui/PlaylistPanel.cpp
     src/ui/ChannelBrowser.cpp
-    src/ui/FavoritesView.cpp
-    src/ui/CellOverlay.cpp)
+    src/ui/FavoritesView.cpp)
 
 # The version lives only in project() above. The .rc files and the manifests of
 # the app and the installer get it from these generated files.

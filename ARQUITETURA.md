@@ -149,8 +149,9 @@ abertura pode levar segundos num servidor que não responde.
 | `open(channel)` | Põe o canal na fila e o seleciona. No máximo 3 abrem ao mesmo tempo (canais não-HLS, espaçados), e um por quadro. |
 | `close(id)` / `closeAll()` | Some da lista na hora; para em segundo plano. |
 | `reload(id)` | Recomeça do zero: esquece falhas e o teto de qualidade da rede. |
-| `select(id)`, `setMuted`, `setVolume` | Só o selecionado tem som. Mudo e volume são por canal, porque a saída é DirectSound; no mmdevice (padrão do VLC) eles valem para o processo inteiro. |
-| `place(x, y, w, h)`, `setLayout`, `setVisible` | Área, Grade/Abas e visibilidade das janelas. |
+| `select(id)` | Só o selecionado tem som; os outros seguem mudos, sem pausar. |
+| `setVolume`, `setMuted` | Um volume e um mudo para o app todo. Valem para quem estiver selecionado e continuam ao trocar, abrir ou reconectar canais. Cada player tem a própria saída (DirectSound), e os mudos também recebem o volume: por isso a troca não dá um instante mais alto. |
+| `place(x, y, w, h)`, `setCellGap`, `setLayout`, `setVisible` | Área, espaço entre os vídeos, Grade/Abas e visibilidade das janelas. |
 | `tick()` | A cada quadro. Fila, reconexão, qualidade, janelas. Só lê memória. |
 | `status()` | Um `Status` por canal: `state`, `hasVideo`, `queued`, `offline`, `error`, célula etc. |
 | `setGridQuality`, `setDecoder` | Opções do usuário; os canais abertos reabrem aos poucos, dois por vez. |
@@ -249,10 +250,10 @@ card e por quadro. Um pedido passa por:
 ### Testes (`tests/player/`)
 
 Som se confere pelo som: `SoundCheck` (por mídia) e `PlayerSmoke sound` (volume, troca,
-mudo, reconexão) gravam só o áudio do próprio processo. Estado de faixa não prova que saiu som.
+mudo, reconexão, qualidade, sem instante mais alto) gravam só o áudio do próprio processo. Estado de faixa não prova que saiu som.
 
 `PlayerSmoke` tem `CMakeLists.txt` próprio e se compila fora do projeto. Modos: `ui`,
-`first`, `net`, `audio`, `sound`, `quality`, `load`, `loop`, `crash`, `crashplay`, `thumbs`,
+`first`, `net`, `sound`, `quality`, `load`, `loop`, `crash`, `crashplay`, `thumbs`,
 `grid` (custo da grade), `options` (trocas com canais abertos) e `cycles` (acusa player preso); uso no topo
 do `.cpp`. Copie os plugins preservando a data (`cp -a`): com `plugins.dat` vencido o
 libVLC leva vários segundos para iniciar.
@@ -268,6 +269,16 @@ libVLC leva vários segundos para iniciar.
 | `ChannelBrowser` | pronto | Filtro TV/Rádio; categorias (`group`) à esquerda; lista de canais com busca; checkbox de seleção múltipla; estrela de favorito. Botão **Abrir selecionados** chama `MultiPlayer::open` para cada um. |
 | `FavoritesView` | pronto | Aba Favoritos: lista de `FavoritesStore`; abrir e desfavoritar. |
 | `Theme`, `Fonts`, `TextureCache` | herdados | Cores, fontes, miniaturas de logo (cache de texturas). |
+
+**Barra de controles** (`MainView::drawControlBar`): uma só, embaixo dos vídeos, em Grade e em Abas. É ImGui na
+própria janela, com espaço reservado, e aparece sempre que há canal aberto. Recarregar, tela cheia e fechar
+agem no canal selecionado; volume e mudo valem para o app inteiro. O volume (0 a 100) fica em `config.json`
+(`"volume"`) e mexer nele tira do mudo. As dicas abrem dentro da barra, porque acima dela o vídeo as cobriria.
+
+- **Tela cheia:** a mesma barra, por 2,5 s depois do último movimento do mouse. A janela nativa do vídeo cobre o
+  que o ImGui desenha, então `cutVideo` recorta a faixa de baixo dela (`SetWindowRgn`) enquanto a barra aparece.
+- **Canal selecionado na Grade:** contorno vermelho de 3 px (`col::kRing`), no espaço entre as células
+  (`MultiPlayer::setCellGap`). Em Abas e em tela cheia não há contorno.
 
 **Idiomas** (`src/core/I18n.h`): pt, en, es, fr, de, it, tr, ru e zh, um arquivo por idioma em
 `src/core/lang/`, compilados no executável. Começa no idioma do Windows (ou inglês) e muda em Config.

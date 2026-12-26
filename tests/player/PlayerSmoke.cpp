@@ -1,9 +1,8 @@
 // Harness da camada de player. Rodar com libvlc.dll e plugins\ ao lado do exe.
 //   PlayerSmoke ui      <lista.m3u> <segundos>    trava a UI? mede open/tick+status/close
 //   PlayerSmoke first   <lista.m3u> [segundos]    tempo ate cada canal ter imagem
-//   PlayerSmoke sound   <4 tons + 1 curto.m3u>    som emitido: volume, troca, mudo, reconexao
+//   PlayerSmoke sound   <4 tons, 1 curto, 1 HLS.m3u>   som emitido: volume, troca, mudo, reconexao, qualidade
 //   PlayerSmoke net     <lista.m3u> [segundos]    mudancas de teto de qualidade ao longo do tempo
-//   PlayerSmoke audio   <lista.m3u>               20 trocas de selecao; so o selecionado com som
 //   PlayerSmoke quality <lista.m3u>               qualidade ao mudar contagem e layout
 //   PlayerSmoke load    <lista.m3u> <n> <teto> <hw 0|1>   custo de n copias do 1o canal
 //   PlayerSmoke grid    <lista.m3u> <segundos> [qualidade 0-2] [cpu 0|1]   custo da grade
@@ -128,8 +127,8 @@ struct Ui {
     }
     void dump() {
         for (const auto& s : mp->status()) {
-            std::printf("  %-26.26s estado=%d video=%d mudo=%d teto=%d reconex=%d", s.name.c_str(), (int)s.state,
-                        s.hasVideo, s.audioMuted, s.maxHeight, s.reconnects);
+            std::printf("  %-26.26s estado=%d video=%d teto=%d reconex=%d", s.name.c_str(), (int)s.state,
+                        s.hasVideo, s.maxHeight, s.reconnects);
 #ifndef OLD_API
             std::printf(" fila=%d fora=%d altura=%d", s.queued, s.offline, s.videoHeight);
 #endif
@@ -167,37 +166,6 @@ int testUi(const std::vector<models::Channel>& chans, int seconds) {
     return 0;
 }
 
-int testAudio(const std::vector<models::Channel>& chans) {
-    Ui ui;
-    for (const auto& c : chans) ui.mp->open(c);
-    const bool all = ui.until(40000, [&] { return ui.count(S::Playing) == (int)chans.size(); });
-    ui.run(3000);
-    std::printf("todos tocando: %d\n", all);
-    ui.dump();
-    int bad = 0; double worst = 0;
-    for (int i = 0; i < 20; ++i) {
-        const std::string id = chans[(i * 3 + 1) % chans.size()].id;
-        ui.mp->select(id);
-        const auto t = Clock::now();
-        // Certo = exatamente o selecionado com faixa de audio ativa, ninguem parado.
-        const auto right = [&] {
-            for (const auto& s : ui.mp->status())
-                if (s.audioMuted != (s.id != id) || s.state == S::Paused || s.state == S::Stopped ||
-                    s.state == S::Error || s.state == S::Ended) return false;
-            return true;
-        };
-        if (ui.until(1500, right)) worst = std::max(worst, msSince(t));
-        else { ++bad; std::printf("troca %d ERRADA (%s)\n", i, id.c_str()); ui.dump(); }
-        ui.run(400);
-        if (!right()) { ++bad; std::printf("troca %d nao se manteve\n", i); }
-    }
-    std::printf("AUDIO: %d falhas em 20 trocas; pior tempo ate valer: %.0f ms\n", bad, worst);
-    ui.report("tick+status");
-    std::fflush(stdout);
-    ui.mp.reset();
-    return bad;
-}
-
 // Tempo ate cada canal ter imagem, abrindo todos juntos.
 int testFirst(const std::vector<models::Channel>& chans, int seconds) {
     Ui ui;
@@ -218,68 +186,108 @@ int testFirst(const std::vector<models::Channel>& chans, int seconds) {
 int testSound(const std::vector<models::Channel>& chans) {
     const double freq[4] = {400, 700, 1100, 1700};
     ProcessAudio audio;
-    if (!audio.start() || chans.size() < 4) { std::printf("sem captura de audio, ou lista curta\n"); return 2; }
+    if (!audio.start() || chans.size() < 6) { std::printf("sem captura de audio, ou lista curta\n"); return 2; }
     int bad = 0;
+    const auto check = [&](bool ok, const char* what) { if (!ok) ++bad; std::printf("  %s %s\n", ok ? "ok   " : "FALHA", what); };
+    // Maior som em janelas de 40 ms: pega o instante alto que uma media esconderia.
+    const auto peak = [&](Ui& ui, int ms) {
+        double top = 0;
+        ui.until(ms, [&] { top = std::max(top, audio.rms(40)); return false; });
+        return top;
+    };
+    double low = 0;   // som no volume 40, a referencia do resto
     {
         Ui ui;
+        ui.mp->setVolume(100);   // antes de haver canal: tem de valer
         for (int i = 0; i < 4; ++i) ui.mp->open(chans[i]);
         ui.until(30000, [&] { return ui.count(S::Playing) == 4; });
-        ui.run(2000);
         ui.mp->select(chans[0].id);
-        double base = 0;
-        for (int vol : {100, 50, 0, 100}) {
-            ui.mp->setVolume(chans[0].id, vol);
+        ui.until(10000, [&] { return audio.tone(freq[0], 200) > 0.0005; });   // o disco frio atrasa o primeiro som
+        ui.run(1000);
+        const double base = audio.tone(freq[0], 500);
+        for (int vol : {50, 0, 40}) {
+            ui.mp->setVolume(vol);
             ui.run(1500);
             const double t = audio.tone(freq[0], 500);
-            if (vol == 100) base = t;
-            std::printf("volume %3d: %.4f (%.0f%% do volume 100)\n", vol, t, base > 0 ? t / base * 100 : 0);
-            bad += vol == 0 ? t > 0.0005 : t < 0.001;
+            std::printf("volume %3d: %.5f (%.1f%% do volume 100)\n", vol, t, base > 0 ? t / base * 100 : 0);
+            check(vol == 0 ? t < base * 0.002 : t > base * 0.02 && t < base * 0.5, "volume");
         }
-        double worst = 0;
+        low = audio.rms(500);
+        double worst = 0, top = 0;
+        int wrong = 0;
         for (int i = 0; i < 20; ++i) {
             const int k = (i * 3 + 1) % 4;
             ui.mp->select(chans[k].id);
             const auto t0 = Clock::now();
             const auto right = [&] {
+                top = std::max(top, audio.rms(40));
                 for (int j = 0; j < 4; ++j) {
                     const double t = audio.tone(freq[j], 200);
-                    if (j == k ? t < 0.001 : t > 0.0004) return false;
+                    if (j == k ? t < low * 0.9 || t > low * 2 : t > low * 0.3) return false;
                 }
                 return true;
             };
             const bool ok = ui.until(2500, right);
             worst = std::max(worst, msSince(t0));
-            ui.run(500);
-            if (!ok || !right()) {
-                ++bad;
-                std::printf("troca %d para %s ERRADA:", i, chans[k].name.c_str());
-                for (int j = 0; j < 4; ++j) std::printf(" %.0fHz=%.4f", freq[j], audio.tone(freq[j], 200));
-                std::printf("\n");
-            }
+            top = std::max(top, peak(ui, 500));
+            if (!ok || !right()) ++wrong;
         }
-        std::printf("20 trocas; pior tempo ate so o novo soar: %.0f ms\n", worst);
-        ui.mp->setMuted(ui.mp->selectedId(), true);
+        std::printf("20 trocas no volume 40: %d erradas, pior tempo %.0f ms, maior som %.2fx\n", wrong, worst, top / low);
+        check(wrong == 0, "so o selecionado soa, no mesmo volume");
+        check(top < low * 2, "troca sem instante mais alto");
+        ui.mp->setMuted(true);
         ui.run(1200);
-        std::printf("mudo: %.4f\n", audio.rms(300));
-        bad += audio.rms(300) > 0.0005;
-        ui.mp->setMuted(ui.mp->selectedId(), false);
+        top = 0;
+        for (int i = 0; i < 6; ++i) { ui.mp->select(chans[(i * 3 + 1) % 4].id); top = std::max(top, peak(ui, 500)); }
+        ui.mp->close(chans[3].id);
+        ui.mp->open(chans[3]);
+        top = std::max(top, peak(ui, 4000));
+        std::printf("mudo, trocando e abrindo canal: %.2fx\n", top / low);
+        check(top < low * 0.1 && ui.mp->muted() && ui.mp->volume() == 40, "continua mudo");
+        ui.mp->setMuted(false);
         ui.run(1200);
-        std::printf("volta do mudo: %.4f\n", audio.rms(300));
-        bad += audio.rms(300) < 0.001;
+        const double back = audio.rms(300);
+        check(back > low * 0.7 && back < low * 1.4, "sai do mudo no mesmo volume");
     }
-    if (chans.size() > 4) {   // termina a cada 7 s: o som tem de voltar em toda reconexao
-        Ui ui;
-        ui.mp->open(chans[4]);
-        int returns = 0;
-        bool sounding = false;
-        ui.until(40000, [&] {
-            const double t = audio.tone(900, 200);
-            if (!sounding && t > 0.001) { sounding = true; ++returns; }
-            if (sounding && t < 0.0003) sounding = false;
-            return returns >= 4;
-        });
-        std::printf("reconexao: o som comecou %d vezes em ate 40 s (esperado 4)\n", returns);
-        bad += returns < 4;
+    // Curto: termina a cada poucos segundos e reconecta. HLS: reabre ao trocar qualidade e decodificador.
+    for (const bool hls : {false, true}) {
+        for (const bool muted : {false, true}) {
+            audio.clear();
+            Ui ui;
+            ui.mp->setVolume(40);
+            ui.mp->setMuted(muted);
+            if (hls) ui.mp->open(chans[0]);   // com dois canais vale o teto da grade
+            ui.mp->open(chans[hls ? 5 : 4]);
+            double top = 0;
+            int returns = 0, step = 0, checked = 0;
+            bool sounding = false;
+            const auto t0 = Clock::now();
+            auto stepAt = t0;
+            ui.until(40000, [&] {
+                const double r = audio.rms(40);
+                top = std::max(top, r);
+                if (!sounding && r > low * 0.5) { sounding = true; returns += !hls; }
+                if (sounding && r < low * 0.05) sounding = false;
+                // Reabrir um HLS local cala por so 20 a 50 ms: confere o som 3 s depois de cada troca.
+                if (hls && checked < step && msSince(stepAt) > 3000) {
+                    ++checked;
+                    const double now = audio.rms(300);
+                    returns += now > low * 0.7 && now < low * 1.4;
+                }
+                if (hls && step < 3 && msSince(stepAt) > 7000) {
+                    stepAt = Clock::now();
+                    if (step == 0) ui.mp->setGridQuality(player::MultiPlayer::GridQuality::High);
+                    if (step == 1) ui.mp->setDecoder(player::MultiPlayer::Decoder::Cpu);
+                    if (step == 2) ui.mp->reload(chans[5].id);
+                    ++step;
+                }
+                return hls ? checked == 3 : !muted && returns >= 4;
+            });
+            std::printf("%s%s: voltou a soar %d vezes, maior som %.2fx\n",
+                        hls ? "qualidade, CPU e recarregar" : "reconexao", muted ? " (mudo)" : "", returns, top / low);
+            check(muted ? top < low * 0.1 : returns >= (hls ? 3 : 4), muted ? "continua mudo ao reabrir" : "som volta");
+            if (!muted) check(top < low * 2, "reabre sem instante mais alto");
+        }
     }
     std::printf("SOM: %s\n", bad ? "REPROVADO" : "APROVADO");
     std::fflush(stdout);
@@ -660,7 +668,6 @@ int main(int argc, char** argv) {
     if (mode == "net")     return testNetwork(chans, argc > 3 ? std::atoi(argv[3]) : 60);
     if (mode == "sound")   return testSound(chans);
     if (mode == "first")   return testFirst(chans, argc > 3 ? std::atoi(argv[3]) : 20);
-    if (mode == "audio")   return testAudio(chans);
     if (mode == "quality") return testQuality(chans);
 #ifndef OLD_API
     if (mode == "load" && argc > 5) return testLoad(chans[0], std::atoi(argv[3]), std::atoi(argv[4]), std::atoi(argv[5]) != 0);
