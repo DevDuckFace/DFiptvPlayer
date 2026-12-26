@@ -1,7 +1,7 @@
 ﻿cmake_minimum_required(VERSION 3.21)
 
 project(DFiptvPlayer
-        VERSION 1.5.0
+        VERSION 1.5.1
         DESCRIPTION "IPTV playlist player (M3U/M3U8) with multi-window VLC playback"
         LANGUAGES C CXX)
 

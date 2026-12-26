@@ -1,6 +1,6 @@
 # DFiptvPlayer
 
-Player IPTV para Windows 10 e 11 (64 bits). Versão 1.5.0.
+Player IPTV para Windows 10 e 11 (64 bits). Versão 1.5.1.
 
 - **Playlists:** várias listas M3U/M3U8, por endereço ou arquivo, de TV ou rádio, separadas por categoria.
 - **Vários canais ao mesmo tempo**, lado a lado, com miniaturas e favoritos. O selecionado tem contorno vermelho e é o que tem som.
@@ -17,7 +17,7 @@ O programa não traz canais: você usa as suas próprias listas.
 
 ## Instalar
 
-Rode `DFiptvPlayer-1.5.0-setup.exe`. Não pede administrador, mas precisa de internet: ele baixa o VLC
+Rode `DFiptvPlayer-1.5.1-setup.exe`. Não pede administrador, mas precisa de internet: ele baixa o VLC
 (cerca de 83 MB) do site oficial e confere o arquivo antes de usar. Instalar por cima de uma versão
 anterior mantém playlists, favoritos e configurações, que ficam em `%LOCALAPPDATA%\DFiptvPlayer`.
 
@@ -34,5 +34,6 @@ na pasta do projeto.
 
 ## Licenças
 
-O código do app segue o arquivo `LICENSE`. A libVLC é da VideoLAN (LGPL 2.1 ou posterior), usada sem
-modificação: https://www.videolan.org/vlc/
+O código do app segue o arquivo `LICENSE`. A libVLC é da VideoLAN (LGPL 2.1 ou posterior), com os
+arquivos oficiais, sem alteração: https://www.videolan.org/vlc/. Só na memória, ao abrir, o app ajusta
+três ponteiros internos da `libvlccore.dll` para gastar menos CPU (`src/player/VlcWaitFix.cpp`).

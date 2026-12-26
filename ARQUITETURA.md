@@ -3,7 +3,7 @@
 Player IPTV para Windows, derivado do DFTwitchStream (`C:\Projetos\projetoDFTwitchStream`,
 que não foi modificado). Mesma base técnica: C++20, Win32, GLFW + OpenGL 3.3,
 Dear ImGui (docking, v1.91.9b), libVLC 3.0.24 embutido in-process, nlohmann/json.
-Versão atual: 1.5.0.
+Versão atual: 1.5.1.
 
 Este documento é o contrato entre as sessões de trabalho. Cada camada tem
 fronteira clara: quem está fora dela só usa a interface pública descrita aqui.
