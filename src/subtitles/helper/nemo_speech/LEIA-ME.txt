@@ -1,0 +1,2 @@
+Cabeçalho do NeMo-Speech.cpp 0.4.0, sem alterações (Apache-2.0, licenses/NeMo-Speech.cpp-LICENSE.txt).
+Preso à versão do pacote: ao trocar kAsrRuntimeId em PackItems.h, troque este arquivo e a versão conferida em Speech.h.

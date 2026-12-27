@@ -1,0 +1,215 @@
+#pragma once
+// O llama-server.exe oficial, aberto só para este processo: escuta apenas neste PC, numa porta
+// sorteada, com uma chave nova a cada vez. Fica fora daqui para que a versão dele possa mudar
+// sem depender das estruturas do llama.h, e para que ele aceite o formato de qualquer modelo.
+
+#include "Speech.h"
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <bcrypt.h>
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "bcrypt.lib")
+
+namespace dfiptv::subtitles {
+
+class Server {
+public:
+    using Cancelled = std::function<bool()>;
+
+    // Volta quando o modelo já está na placa.
+    Server(const std::wstring& dir, const std::wstring& model) {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        unsigned char random[24];
+        if (BCryptGenRandom(nullptr, random, sizeof random, BCRYPT_USE_SYSTEM_PREFERRED_RNG)) throw Failure("subtitles.error.start", "servidor: sem chave");
+        for (const unsigned char b : random) for (const int n : {b >> 4, b & 15}) m_key += "0123456789abcdef"[n];
+
+        // Fecha junto com este processo, seja como for que ele termine.
+        m_job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(m_job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
+
+        for (int attempt = 0; attempt < 3; ++attempt) {   // outro programa pode pegar a porta antes dele
+            m_port = freePort();
+            start(dir, model);
+            if (waitReady()) {
+                SetPriorityClass(m_process, NORMAL_PRIORITY_CLASS);
+                return;
+            }
+        }
+        throw Failure("subtitles.model.unsupported", "servidor: o modelo nao abriu");
+    }
+    Server(const Server&) = delete;   // vive até o fim do processo
+    Server& operator=(const Server&) = delete;
+
+    // `body` nulo = GET. Resposta nula = cancelado. Cancelar fecha a conexão, e o servidor para de gerar.
+    nlohmann::json ask(const char* path, const nlohmann::json& body, const Cancelled& cancelled) {
+        int status = 0;
+        const std::string answer = request(path, body, cancelled, status);
+        if (cancelled()) return {};
+        if (status != 200) throw Failure("subtitles.error.crashed", std::string("servidor: ") + path + ", codigo " + std::to_string(status));
+        return nlohmann::json::parse(answer, nullptr, false);
+    }
+
+    // O modelo continua `prompt`. Os pedaços vêm um a um: é ao falhar em enviar o próximo que o
+    // servidor percebe na hora que foi cancelado; esperando a resposta inteira, ele só confere a cada segundo.
+    // `finished`: false = chegou ao limite sem terminar.
+    std::string complete(const std::string& prompt, int limit, const std::vector<std::string>& stop, const Cancelled& cancelled, bool& finished) {
+        int status = 0;
+        const std::string answer = request("/completion", {{"prompt", prompt}, {"n_predict", limit}, {"temperature", 0},
+            {"cache_prompt", true}, {"stop", stop}, {"stream", true}}, cancelled, status);
+        finished = false;
+        if (cancelled()) return {};
+        if (status != 200) throw Failure("subtitles.error.crashed", "servidor: /completion, codigo " + std::to_string(status));
+        std::string out;
+        for (size_t at = 0; at < answer.size();) {
+            const size_t end = std::min(answer.find('\n', at), answer.size());
+            if (answer.compare(at, 6, "data: ") == 0) {
+                const auto part = nlohmann::json::parse(answer.substr(at + 6, end - at - 6), nullptr, false);
+                if (part.is_object()) {
+                    out += part.value("content", "");
+                    if (part.value("stop", false)) finished = part.value("stop_type", "") != "limit";
+                }
+            }
+            at = end + 1;
+        }
+        return out;
+    }
+
+private:
+    static unsigned short freePort() {
+        const SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a = address(0);
+        int size = sizeof a;
+        bind(s, reinterpret_cast<sockaddr*>(&a), size);
+        getsockname(s, reinterpret_cast<sockaddr*>(&a), &size);
+        closesocket(s);
+        return ntohs(a.sin_port);
+    }
+    static sockaddr_in address(unsigned short port) {
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return a;
+    }
+
+    void start(const std::wstring& dir, const std::wstring& model) {
+        // --cache-ram 0: por padrão ele guardaria até 8 GB de conversas antigas na RAM.
+        std::wstring cmd = L"\"" + dir + L"\\llama-server.exe\" -m \"" + model + L"\" --host 127.0.0.1 --port " + std::to_wstring(m_port)
+            + L" -ngl 99 -c 1024 -b 512 -ub 512 -np 1 -t 2 -tb 2 --threads-http 2 --cache-ram 0 --load-mode none -fit off"
+              L" --jinja --offline --no-slots --no-ui --log-disable";
+        // A chave vai pelo ambiente, que os outros programas não veem na lista de processos. As
+        // LLAMA_* que a pessoa tenha no Windows mudariam as opções daqui.
+        std::wstring env;
+        wchar_t* all = GetEnvironmentStringsW();
+        for (const wchar_t* e = all; *e; e += wcslen(e) + 1)
+            if (_wcsnicmp(e, L"LLAMA_", 6) != 0) env.append(e, wcslen(e) + 1);
+        FreeEnvironmentStringsW(all);
+        env += L"LLAMA_API_KEY=" + std::wstring(m_key.begin(), m_key.end()) + L'\0';
+        env += L'\0';
+        STARTUPINFOW si{};
+        si.cb = sizeof si;
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW((dir + L"\\llama-server.exe").c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, env.data(), dir.c_str(), &si, &pi))
+            throw Failure("subtitles.error.start", "servidor: nao abriu, erro " + std::to_string(GetLastError()));
+        if (!AssignProcessToJobObject(m_job, pi.hProcess)) {
+            TerminateProcess(pi.hProcess, 1);
+            throw Failure("subtitles.error.start", "servidor: sem job");
+        }
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+        if (m_process) CloseHandle(m_process);
+        m_process = pi.hProcess;
+        m_pid = pi.dwProcessId;
+    }
+
+    bool waitReady() {
+        while (WaitForSingleObject(m_process, 30) == WAIT_TIMEOUT) {
+            if (!listening()) continue;
+            int status = 0;
+            request("/health", nullptr, [] { return false; }, status);
+            if (status == 200) return true;
+        }
+        return false;
+    }
+
+    // Quem escuta na porta é mesmo o processo que abrimos? Só então a chave e o texto vão para lá.
+    bool listening() const {
+        ULONG size = 0;
+        GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        std::vector<char> data(size + 4096);
+        size = ULONG(data.size());
+        if (GetExtendedTcpTable(data.data(), &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)) return false;
+        const auto* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(data.data());
+        for (DWORD i = 0; i < table->dwNumEntries; ++i)
+            if (ntohs(u_short(table->table[i].dwLocalPort)) == m_port && table->table[i].dwOwningPid == m_pid) return true;
+        return false;
+    }
+
+    std::string request(const char* path, const nlohmann::json& body, const Cancelled& cancelled, int& status) const {
+        struct Socket { SOCKET s; ~Socket() { closesocket(s); } } c{socket(AF_INET, SOCK_STREAM, 0)};
+        const sockaddr_in to = address(m_port);
+        if (WaitForSingleObject(m_process, 0) != WAIT_TIMEOUT || connect(c.s, reinterpret_cast<const sockaddr*>(&to), sizeof to)) return {};
+        const BOOL now = TRUE;
+        setsockopt(c.s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&now), sizeof now);
+        const std::string data = body.is_null() ? "" : body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        const std::string all = std::string(body.is_null() ? "GET " : "POST ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer " + m_key
+            + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(data.size()) + "\r\n\r\n" + data;
+        for (size_t at = 0; at < all.size();) {
+            const int n = send(c.s, all.data() + at, int(all.size() - at), 0);
+            if (n <= 0) return {};
+            at += size_t(n);
+        }
+        std::string in;
+        for (const auto began = std::chrono::steady_clock::now(); std::chrono::steady_clock::now() - began < std::chrono::seconds(60);) {
+            if (cancelled()) return {};
+            fd_set ready;
+            FD_ZERO(&ready);
+            FD_SET(c.s, &ready);
+            const timeval wait{0, 10'000};
+            if (select(0, &ready, nullptr, nullptr, &wait) <= 0) continue;
+            char buf[16384];
+            const int n = recv(c.s, buf, sizeof buf, 0);
+            if (n > 0) { in.append(buf, size_t(n)); continue; }
+            const size_t head = in.find("\r\n\r\n");   // com "Connection: close", o fim da conexão é o fim da resposta
+            if (n < 0 || head == std::string::npos || in.size() < 12) return {};
+            status = std::atoi(in.c_str() + 9);
+            std::string headers = in.substr(0, head);
+            for (char& ch : headers) if (ch >= 'A' && ch <= 'Z') ch += 32;
+            if (headers.find("transfer-encoding: chunked") == std::string::npos) return in.substr(head + 4);
+            std::string out;
+            for (size_t at = head + 4; at < in.size();) {   // tamanho em hexadecimal, linha, pedaço, linha
+                const size_t line = in.find("\r\n", at);
+                const size_t part = std::strtoul(in.c_str() + at, nullptr, 16);
+                if (line == std::string::npos || !part || part > in.size() - line - 2) break;
+                out.append(in, line + 2, part);
+                at = line + 2 + part + 2;
+            }
+            return out;
+        }
+        return {};
+    }
+
+    std::string    m_key;
+    unsigned short m_port = 0;
+    HANDLE         m_job = nullptr, m_process = nullptr;
+    DWORD          m_pid = 0;
+};
+
+} // namespace dfiptv::subtitles
