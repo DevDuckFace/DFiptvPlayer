@@ -1,0 +1,7 @@
+#EXTM3U
+#EXTINF:-1 tvg-id="mux.hls" group-title="TV",Mux Test HLS (Big Buck Bunny)
+https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8
+#EXTINF:-1 tvg-id="somafm.groovesalad" group-title="Rádio",SomaFM Groove Salad (MP3)
+https://ice1.somafm.com/groovesalad-128-mp3
+#EXTINF:-1 tvg-id="somafm.defcon" group-title="Rádio",SomaFM DEF CON (AAC)
+https://ice2.somafm.com/defcon-128-aac

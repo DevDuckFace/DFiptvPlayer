@@ -1,0 +1,5 @@
+#EXTM3U
+#EXTINF:-1 tvg-id="c0" group-title="Haber",TRT Türk
+http://exemplo.test/0.m3u8
+#EXTINF:-1 tvg-id="c1" group-title="Çocuk",Iþýklý Þehir Kanalý
+http://exemplo.test/1.m3u8

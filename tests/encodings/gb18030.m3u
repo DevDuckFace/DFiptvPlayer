@@ -1,0 +1,5 @@
+#EXTM3U
+#EXTINF:-1 tvg-id="c0" group-title="新闻",凤凰卫视中文台
+http://exemplo.test/0.m3u8
+#EXTINF:-1 tvg-id="c1" group-title="新闻",香港㐂電視
+http://exemplo.test/1.m3u8

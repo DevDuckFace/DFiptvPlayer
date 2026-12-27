@@ -1,0 +1,7 @@
+#EXTM3U
+#EXTINF:-1 tvg-id="c0" group-title="Notícias",Televisão São Paulo
+http://exemplo.test/0.m3u8
+#EXTINF:-1 tvg-id="c1" group-title="Español",Canal Niños
+http://exemplo.test/1.m3u8
+#EXTINF:-1 tvg-id="c2" group-title="Français",Télé Québec
+http://exemplo.test/2.m3u8
