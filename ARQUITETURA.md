@@ -1,113 +1,117 @@
-# DFiptvPlayer — Arquitetura
+# DFiptvPlayer — Architecture
 
-Player IPTV para Windows, derivado do DFTwitchStream (`C:\Projetos\projetoDFTwitchStream`,
-que não foi modificado). Mesma base técnica: C++20, Win32, GLFW + OpenGL 3.3,
-Dear ImGui (docking, v1.91.9b), libVLC 3.0.24 embutido in-process, nlohmann/json.
-Versão atual: 1.5.1.
+IPTV player for Windows, derived from DFTwitchStream. Same technical base: C++20, Win32,
+GLFW + OpenGL 3.3, Dear ImGui (docking, v1.91.9b), libVLC 3.0.24 embedded in-process,
+nlohmann/json. Current version: 1.7.0.
 
-Este documento é o contrato entre as sessões de trabalho. Cada camada tem
-fronteira clara: quem está fora dela só usa a interface pública descrita aqui.
-
----
-
-## 1. Visão geral
-
-```
-            +-----------------------------+
-            |  app/  App (janela, loop)   |   <- dono do ciclo de vida
-            +--------------+--------------+
-                           |
-            +--------------v--------------+
-            |  ui/  MainView + painéis    |   <- sessão "interface"
-            +---+------------+--------+---+
-                |            |        |
-     +----------v--+  +------v----+  +v-----------------+
-     | storage/    |  | parser/   |  | player/          |  <- sessão "VLC"
-     | JSON em     |  | M3U/M3U8  |  | MultiPlayer ->   |     (player/)
-     | appDataDir  |  | -> Channel|  | VlcPlayer (xN)   |
-     +------+------+  +-----+-----+  +--------+---------+
-            |               |                 |
-            +-------+-------+-----------------+
-                    |
-              models/  (Channel, Playlist)   <- sem dependências
-              core/    (Log, Util, Http)     <- utilitários
-```
-
-Regras de dependência (não violar):
-
-- `models/` não inclui nada do projeto.
-- `parser/`, `storage/`, `player/` **não** incluem `ui/` nem `app/`.
-- `ui/` pode usar tudo acima; só `ui/` e `app/` chamam ImGui.
-- `core/` não conhece nenhuma camada de domínio.
-- Nada pode depender de Twitch (o código Twitch foi removido).
+This document is the contract between the layers. Each layer has a clear boundary:
+code outside it only uses the public interface described here.
 
 ---
 
-## 2. Estrutura de pastas
+## 1. Overview
 
-| Pasta | Conteúdo | Status | Quem implementa |
-|---|---|---|---|
-| `src/main.cpp` | Entrada (DPI, mutex, `App::init/run/shutdown`) | pronto | base |
-| `src/app/` | `App` (janela GLFW, ImGui, barra de título, fila `post`/`runAsync`), `WindowChrome` (sem barra nativa) | pronto | base |
-| `src/core/` | `Log` (log em `dfiptv.log`), `Util` (strings, caminhos, `appDataDir()`), `Http` (WinHTTP), `I18n` + `lang/*.inc` (textos em nove idiomas), `VlcLoader` (carrega a libVLC) | pronto | base |
-| `src/models/` | `Channel`, `Playlist` | **definido** | base (ajustes: sessão parser/storage) |
-| `src/parser/` | `M3uParser` — M3U/M3U8 → `Channel` | pronto | sessão **parser/storage** |
-| `src/storage/` | `PlaylistStore`, `FavoritesStore` — JSON em `%LOCALAPPDATA%\DFiptvPlayer` | pronto | sessão **parser/storage** |
-| `src/player/` | `VlcPlayer`, `VideoSurface`, `PlaybackQueue` (do original, reaproveitados) + `MultiPlayer` | pronto | sessão **VLC** |
-| `src/checker/` | `ChannelChecker` — testa os canais de uma playlist ("Checar playlist") | pronto | sessão **checker** |
-| `src/ui/` | `Theme`, `Fonts`, `TextureCache` (base); `MainView`, `PlaylistPanel`, `ChannelBrowser`, `FavoritesView` | pronto | sessão **interface** |
-| `assets/` | ícone da barra (`duck.png`) e `app.ico` | herdado | — |
-| `res/` | `app.rc`, manifesto, ícone do executável | herdado | — |
-| `installer/` | instalador herdado (textos já trocados) | herdado | — |
+```
+  +-----------------------------------------------------------------------+
+  |  app/  App (window, loop)                                             |   <- owns the lifecycle
+  +-----------------------------------+-----------------------------------+
+                                      |
+  +-----------------------------------v-----------------------------------+
+  |  ui/  MainView + panels                                               |   <- user interface
+  +------+---------------+-----------------+--------------------+---------+
+         |               |                 |                    |
+  +------v-----+  +------v-----+  +--------v-------+  +---------v---------+
+  | storage/   |  | parser/    |  | player/        |  | subtitles/        |
+  | JSON in    |  | M3U/M3U8   |  | MultiPlayer -> |  | SubtitleService   |
+  | appDataDir |  | -> Channel |  | VlcPlayer (xN) |  | -> helper process |
+  +------+-----+  +------+-----+  +--------+-------+  +---------+---------+
+         |               |                 |                    |
+         +---------------+------------+----+--------------------+
+                                      |
+    models/  (Channel, Playlist)                                              <- no dependencies
+    core/    (Log, Util, Http, I18n)                                          <- utilities
+```
 
-Pastas de dados (runtime, fora do repositório):
+Dependency rules (do not break them):
 
-- `%LOCALAPPDATA%\DFiptvPlayer\playlists.json` — metadados das playlists
-- `%LOCALAPPDATA%\DFiptvPlayer\favorites.json` — ids dos canais favoritos
+- `models/` includes nothing from the project.
+- `parser/`, `storage/`, `player/` and `subtitles/` do **not** include `ui/` or `app/`.
+- `subtitles/` does not include `player/` either: it receives the sound through `AudioInput`, which `ui/` connects to the player.
+- `ui/` may use everything above; only `ui/` and `app/` call ImGui.
+- `core/` knows nothing about the domain layers.
+- Nothing may depend on Twitch (the Twitch code was removed).
+
+---
+
+## 2. Folder structure
+
+| Folder | Contents | Status |
+|---|---|---|
+| `src/main.cpp` | Entry point (DPI, mutex, `App::init/run/shutdown`) | ready |
+| `src/app/` | `App` (GLFW window, ImGui, title bar, `post`/`runAsync` queue), `WindowChrome` (no native title bar) | ready |
+| `src/core/` | `Log` (log in `dfiptv.log`), `Util` (strings, paths, `appDataDir()`), `Http` (WinHTTP), `I18n` + `lang/*.inc` (texts in nine languages), `VlcLoader` (loads libVLC) | ready |
+| `src/models/` | `Channel`, `Playlist` | **defined** |
+| `src/parser/` | `M3uParser` — M3U/M3U8 → `Channel` | ready |
+| `src/storage/` | `PlaylistStore`, `FavoritesStore` — JSON in `%LOCALAPPDATA%\DFiptvPlayer` | ready |
+| `src/player/` | `VlcPlayer`, `VideoSurface`, `PlaybackQueue` (reused from the original) + `MultiPlayer`, `ThumbnailService`, `AudioTap` (sound for the subtitles), `VlcWaitFix` | ready |
+| `src/subtitles/` | `SubtitleService` (automatic subtitles), logic for sentences, language and timing, `PackItems.h` (what the installer downloads); `helper/` is the separate program `dfiptv-legenda.exe`, with the headers of NeMo-Speech.cpp | ready |
+| `src/checker/` | `ChannelChecker` — tests the channels of a playlist ("Check playlist") | ready |
+| `src/ui/` | `Theme`, `Fonts`, `TextureCache` (base); `MainView`, `PlaylistPanel`, `ChannelBrowser`, `FavoritesView`, `SubtitleView`, `SubtitleModels` | ready |
+| `assets/` | title bar icon (`duck.png`) and `app.ico` | inherited |
+| `res/` | `app.rc`, manifest, executable icon; `legenda.rc` and `legenda.manifest` (version information and UTF-8 of `dfiptv-legenda.exe`) | ready |
+| `installer/` | Installer and uninstaller: wizard in four languages (`setup.cpp`), packing tool (`pack.cpp`), download of VLC (`VlcRuntime`, `VlcPackage`) and of the automatic subtitles (`SubtitlePack`) | ready |
+| `vlc/` | `plugins.txt` (allowlist of libVLC plugins) and `VlcVersion.h.in` (template for the pinned version) | ready |
+| `licenses/` | License texts of the parts used by the automatic subtitles; they ship inside the installer | ready |
+| `tests/` | Tests of the parser, storage, checker, languages and subtitles; `installer/`, `player/` and `subtitles/` have their own (see [section 9](#9-build-tests-and-installer)) | ready |
+
+Data folders (runtime, outside the repository):
+
+- `%LOCALAPPDATA%\DFiptvPlayer\playlists.json` — playlist metadata
+- `%LOCALAPPDATA%\DFiptvPlayer\favorites.json` — ids of the favorite channels
 - `%LOCALAPPDATA%\DFiptvPlayer\dfiptv.log` — log
 
 ---
 
-## 3. Modelos (`src/models/`)
+## 3. Models (`src/models/`)
 
 ```cpp
 namespace dfiptv::models {
 enum class ChannelType { Tv, Radio };
 
 struct Channel {
-    std::string id;          // hash(playlistId + url), estável; chave de favoritos
-    std::string name;        // texto após a vírgula do #EXTINF (ou tvg-name)
-    std::string url;         // HLS, DASH, HTTP(S), RTSP, RTP, UDP, RTMP, arquivo
+    std::string id;          // hash(playlistId + url), stable; key for favorites
+    std::string name;        // text after the #EXTINF comma (or tvg-name)
+    std::string url;         // HLS, DASH, HTTP(S), RTSP, RTP, UDP, RTMP, file
     std::string logo;        // tvg-logo
-    std::string group;       // group-title ("" => "Sem categoria")
+    std::string group;       // group-title ("" => "No category")
     std::string tvgId;
     ChannelType type;        // parser::guessType
     std::string playlistId;
 };
 
 struct Playlist {
-    std::string id, name, source;  // source: caminho local ou URL
+    std::string id, name, source;  // source: local path or URL
     bool isUrl;
     int64_t addedAt;               // unix seconds
-    std::vector<Channel> channels; // só em memória; não vai para playlists.json
+    std::vector<Channel> channels; // in memory only; not written to playlists.json
 };
 }
 ```
 
-Formatos e protocolos que o VLC deve tocar (`.m3u`, `.m3u8`, `.ts`, `.mp4`, `.mkv`,
+The formats and protocols VLC must play (`.m3u`, `.m3u8`, `.ts`, `.mp4`, `.mkv`,
 `.mpg/.mpeg`, `.avi`, `.mpd`, `.mp3`, `.aac`; HLS, MPEG-DASH, HTTP/HTTPS, RTSP, RTP,
-UDP, RTMP) são responsabilidade do `VlcPlayer` — o modelo só guarda a `url`.
-Se a URL for uma playlist `.m3u/.m3u8` dentro de canal, isso é tratado pela sessão VLC/parser.
+UDP, RTMP) are the responsibility of `VlcPlayer`; the model only stores the `url`.
+If the URL is itself an `.m3u/.m3u8` playlist inside a channel, the player and parser layers handle it.
 
 ---
 
 ## 4. Parser (`src/parser/M3uParser.h`)
 
-| Função | Responsabilidade |
+| Function | Responsibility |
 |---|---|
-| `ParseResult parseM3u(const std::string& content, const std::string& playlistId)` | Parseia texto M3U/M3U8: `#EXTM3U`, `#EXTINF` com `tvg-id`, `tvg-name`, `tvg-logo`, `group-title`; `#EXTGRP` como fallback de grupo; URL sem `#EXTINF` vira canal com nome = URL. Aceita BOM e CRLF. |
-| `ParseResult loadPlaylist(const std::string& source, const std::string& playlistId)` | Lê arquivo local ou baixa URL (via `core/Http`) e chama `parseM3u`. Não bloqueia a UI: a UI chama dentro de `App::runAsync` e devolve o resultado por `App::post`. |
-| `models::ChannelType guessType(const models::Channel&)` | Heurística: "radio"/"rádio" no grupo ou nome, ou URL `.aac`/`.mp3` => Radio; senão Tv. |
+| `ParseResult parseM3u(const std::string& content, const std::string& playlistId)` | Parses M3U/M3U8 text: `#EXTM3U`, `#EXTINF` with `tvg-id`, `tvg-name`, `tvg-logo`, `group-title`; `#EXTGRP` as a fallback for the group; a URL without `#EXTINF` becomes a channel whose name is the URL. Accepts BOM and CRLF. |
+| `ParseResult loadPlaylist(const std::string& source, const std::string& playlistId)` | Reads a local file or downloads a URL (through `core/Http`) and calls `parseM3u`. Does not block the UI: the UI calls it inside `App::runAsync` and returns the result through `App::post`. |
+| `models::ChannelType guessType(const models::Channel&)` | Heuristic: "radio"/"rádio" in the group or name, or an `.aac`/`.mp3` URL => Radio; otherwise Tv. |
 
 `ParseResult { bool ok; std::string error; std::vector<models::Channel> channels; }`
 
@@ -115,244 +119,340 @@ Se a URL for uma playlist `.m3u/.m3u8` dentro de canal, isso é tratado pela ses
 
 ## 5. Storage (`src/storage/Storage.h`)
 
-| Classe / função | Responsabilidade |
+| Class / function | Responsibility |
 |---|---|
-| `std::string dataDir()` | `util::appDataDir()` (cria a pasta se faltar). |
-| `PlaylistStore` | `load()` / `save()` de `playlists.json`; `all()`, `add(Playlist)` (retorna id), `remove(id)`, `find(id)`. |
-| `FavoritesStore` | `load()` / `save()` de `favorites.json`; `isFavorite(channelId)`, `toggle(channelId)`, `ids()`. |
+| `std::string dataDir()` | `util::appDataDir()` (creates the folder if missing). |
+| `PlaylistStore` | `load()` / `save()` of `playlists.json`; `all()`, `add(Playlist)` (returns the id), `remove(id)`, `find(id)`. |
+| `FavoritesStore` | `load()` / `save()` of `favorites.json`; `isFavorite(channelId)`, `toggle(channelId)`, `ids()`. |
 
-Regras: JSON com `nlohmann/json`; escrita atômica (grava `*.tmp` e renomeia);
-arquivo ausente = estado vazio, sem erro; JSON corrompido = log + backup
-`*.bad` + estado vazio. Os canais de cada playlist **não** são salvos: são
-reparseados a partir de `source` ao abrir o app.
+Rules: JSON with `nlohmann/json`; atomic writes (write `*.tmp`, then rename);
+missing file = empty state, no error; corrupted JSON = log + `*.bad` backup
++ empty state. The channels of each playlist are **not** saved: they are
+parsed again from `source` when the app opens.
 
 ---
 
 ## 6. Player (`src/player/`)
 
-Um `VlcPlayer` por canal aberto, cada um desenhando numa janela-filha
-(`VideoSurface`) dentro da janela principal, em Grade ou Abas.
+One `VlcPlayer` per open channel, each drawing into a child window
+(`VideoSurface`) inside the main window, in Grid or Tabs.
 
-**Regra principal: nenhuma chamada `libvlc_*` na thread de UI.** Um stop ou uma
-abertura pode levar segundos num servidor que não responde.
+**Main rule: no `libvlc_*` call on the UI thread.** A stop or an open can take
+seconds on a server that does not answer.
 
-- Cada `VlcPlayer` tem uma thread própria. A UI só registra o que quer (vale o
-  último pedido) e lê um snapshot em memória, atualizado por eventos e a cada 250 ms.
-- Só operações de janela ficam na thread de UI. A janela é destruída depois que o
-  stream parou; quem espera por isso precisa atender mensagens (`VlcPlayer::waitClosed`),
-  senão trava, porque a janela do VLC é filha da nossa.
+- Each `VlcPlayer` has its own thread. The UI only records what it wants (the latest
+  request wins) and reads an in-memory snapshot, updated by events and every 250 ms.
+- Only window operations stay on the UI thread. The window is destroyed after the
+  stream has stopped; whoever waits for that must pump messages (`VlcPlayer::waitClosed`),
+  otherwise it hangs, because VLC's window is a child of ours.
 
 ### MultiPlayer (`MultiPlayer.h`)
 
-| Método | Responsabilidade |
+| Method | Responsibility |
 |---|---|
-| `open(channel)` | Põe o canal na fila e o seleciona. No máximo 3 abrem ao mesmo tempo (canais não-HLS, espaçados), e um por quadro. |
-| `close(id)` / `closeAll()` | Some da lista na hora; para em segundo plano. |
-| `reload(id)` | Recomeça do zero: esquece falhas e o teto de qualidade da rede. |
-| `select(id)` | Só o selecionado tem som; os outros seguem mudos, sem pausar. |
-| `setVolume`, `setMuted` | Um volume e um mudo para o app todo. Valem para quem estiver selecionado e continuam ao trocar, abrir ou reconectar canais. Cada player tem a própria saída (DirectSound), e os mudos também recebem o volume: por isso a troca não dá um instante mais alto. |
-| `place(x, y, w, h)`, `setCellGap`, `setLayout`, `setVisible` | Área, espaço entre os vídeos, Grade/Abas e visibilidade das janelas. |
-| `tick()` | A cada quadro. Fila, reconexão, qualidade, janelas. Só lê memória. |
-| `status()` | Um `Status` por canal: `state`, `hasVideo`, `queued`, `offline`, `error`, célula etc. |
-| `setGridQuality`, `setDecoder` | Opções do usuário; os canais abertos reabrem aos poucos, dois por vez. |
-| `activeStreams()` | Passar a `ThumbnailService::setPlaybackLoad()`. |
+| `open(channel)` | Queues the channel and selects it. At most 3 open at the same time (non-HLS channels, spaced out), and one per frame. |
+| `close(id)` / `closeAll()` | Disappears from the list at once; stops in the background. |
+| `reload(id)` | Starts over: forgets failures and the network quality cap. |
+| `select(id)` | Only the selected channel has sound; the others keep playing muted, without pausing. |
+| `setVolume`, `setMuted` | One volume and one mute for the whole app. They apply to whichever channel is selected and persist when channels are switched, opened or reconnected. Each player has its own output (DirectSound), and muted players also receive the volume, so switching never causes a louder instant. |
+| `place(x, y, w, h)`, `setCellGap`, `setLayout`, `setVisible` | Area, gap between the videos, Grid/Tabs and window visibility. |
+| `tick()` | Every frame. Queue, reconnection, quality, windows. Only reads memory. |
+| `status()` | One `Status` per channel: `state`, `hasVideo`, `queued`, `offline`, `error`, cell etc. |
+| `setGridQuality`, `setDecoder` | User options; open channels reopen gradually, two at a time, the one being heard first. The next one waits for the picture to return (up to 8 s). |
+| `gpuReleased` | After `setDecoder(Cpu)`: no channel decodes on the graphics card any more, including those still closing. With 16 channels it takes about 30 s. |
+| `setAudioTap(on)`, `audioTap()` | Delivers the decoded audio of the selected channel (automatic subtitles). See [`AudioTap`](#audio-for-the-subtitles-audiotap). |
+| `activeStreams()` | Pass it to `ThumbnailService::setPlaybackLoad()`. |
 
-- **Reconexão:** esperas de 2, 4, 8 e 16 s; na 5ª falha seguida o canal fica
-  `offline` até `reload()` ou novo `open()`.
-- **Qualidade:** a melhor para canal sozinho ou selecionado em Abas (a tela cheia usa Abas).
-  Lado a lado, o teto vem de `setGridQuality` e não depende de quantos canais há:
+- **Reconnection:** waits of 2, 4, 8 and 16 s; at the 5th failure in a row the channel stays
+  `offline` until `reload()` or a new `open()`.
+- **Quality:** the best one for a channel on its own or selected in Tabs (full screen uses Tabs).
+  Side by side, the cap comes from `setGridQuality` and does not depend on how many channels there are:
 
-  | Nível | Altura | Bitrate |
+  | Level | Height | Bitrate |
   |---|---|---|
-  | `Low` (padrão) | até 360p | 1000 kbps |
-  | `Medium` | até 480p | 1500 kbps |
-  | `High` | até 720p | 3000 kbps |
+  | `Low` (default) | up to 360p | 1000 kbps |
+  | `Medium` | up to 480p | 1500 kbps |
+  | `High` | up to 720p | 3000 kbps |
 
-  Usa `adaptive-logic=fixedrate` com `adaptive-bw` (em KiB/s) e `adaptive-maxheight`: o bitrate
-  vale também sem `RESOLUTION` na playlist, e se nenhuma variante couber o VLC fica com a menor.
-  `highest`, usado antes, pegava a maior sem `RESOLUTION`. Mudar o teto reconecta o canal; o que
-  estava sozinho reabre uma vez, 8 s depois de abrir o segundo. Canal de qualidade única não
-  muda, e o player aprende a não reabri-lo por isso.
-- **Placa ou processador** (`setDecoder`): com `Gpu`, o canal cujo formato a placa recusa usa a CPU
-  sozinho. Na grade, com a placa, cada decodificador tem uma thread; se a placa recusar e a
-  imagem passar de 480p, o canal reabre uma vez com threads automáticas. `Status::gpu` e o log dizem qual vale.
-- **Internet lenta:** engasgos acumulados (5 s, descontando 0,1 s por segundo bom)
-  baixam o teto daquele canal: 1080, 720, 480, 360. Depois de 5 min sem problema
-  tenta um degrau acima; se engasgar de novo em até 3 min, a próxima espera dobra (máx. 40 min).
-- Em Abas, a aba escondida fica com o vídeo desligado; a UI desenha o quadro "sem
-  vídeo" só para a célula selecionada.
+  It uses `adaptive-logic=fixedrate` with `adaptive-bw` (in KiB/s) and `adaptive-maxheight`: the bitrate
+  also applies without `RESOLUTION` in the playlist, and if no variant fits, VLC takes the smallest one.
+  `highest`, used before, picked the largest one without `RESOLUTION`. Changing the cap reconnects the channel; the
+  one that was on its own reopens once, 8 s after the second one is opened. A channel with a single quality does not
+  change, and the player learns not to reopen it for this reason.
+- **Graphics card or processor** (`setDecoder`): with `Gpu`, a channel whose format the card refuses uses the CPU
+  on its own. In the grid, with the graphics card, each decoder has one thread; if the card refuses and the
+  picture is larger than 480p, the channel reopens once with automatic threads. `Status::gpu` and the log say which one is in use.
+- **Slow internet:** accumulated stalls (5 s, minus 0.1 s per good second)
+  lower that channel's cap: 1080, 720, 480, 360. After 5 min without problems it
+  tries one step up; if it stalls again within 3 min, the next wait doubles (max. 40 min).
+- In Tabs, the hidden tab has its video turned off; the UI draws the "no
+  video" frame only for the selected cell.
 
 ### ThumbnailService (`ThumbnailService.h`)
 
-`request`, `state`, `path` e `version` só mexem em memória e podem ser chamados por
-card e por quadro. Um pedido passa por:
+`request`, `state`, `path` and `version` only touch memory and can be called per
+card and per frame. A request goes through:
 
-1. **Sondagem** (até 32 por vez): baixa playlist e um segmento pelo WinHTTP. 404,
-   recusa e DNS falham na hora e ficam 10 min de fora. Tempo esgotado ganha uma segunda
-   chance, com prazo de 10 s, numa fila lenta de 4 vagas.
-2. **Captura** (automática pelo número de núcleos, menos enquanto há canais tocando):
-   o libVLC decodifica os bytes da memória e o primeiro quadro vira JPG de 256x144.
+1. **Probe** (up to 32 at a time): downloads the playlist and one segment through WinHTTP. 404,
+   refusal and DNS errors fail at once and are left out for 10 min. A timeout gets a second
+   chance, with a 10 s limit, in a slow queue with 4 slots.
+2. **Capture** (automatic, by number of cores, fewer while channels are playing):
+   libVLC decodes the bytes from memory and the first frame becomes a 256x144 JPG.
 
-- Imagem de até 24 h aparece na hora; com mais de 30 min é atualizada por trás.
-  `version(id)` muda quando a imagem é trocada (o caminho do arquivo não muda).
-- **Não usar a rede do VLC aqui.** O HTTP/2 dele, sobre o gnutls, às vezes lê memória
-  inválida e derruba o processo (0xC0000005 em `libgnutls_plugin.dll`): 8 quedas em 60
-  rodadas com 30 miniaturas. Baixando pelo WinHTTP, o plugin nem é carregado. Exceções
-  que ainda abrem pelo VLC: DASH, RTSP e afins, byte-range e SAMPLE-AES.
-- **Dizer ao VLC qual demux usar** (`demuxFor`). Ao abrir algo que não é HLS ele testa se
-  é DASH, pelo `libxml`; duas aberturas simultâneas liberam a mesma memória global duas
-  vezes e corrompem o heap. Por isso formato desconhecido é capturado um por vez, e o
-  `MultiPlayer` espaça a abertura de canais não-HLS (um por vez, no máximo 2 s cada).
+- An image up to 24 h old appears at once; one older than 30 min is refreshed in the background.
+  `version(id)` changes when the image is replaced (the file path does not change).
+- **Do not use VLC's network here.** Its HTTP/2, on top of gnutls, sometimes reads invalid
+  memory and crashes the process (0xC0000005 in `libgnutls_plugin.dll`): 8 crashes in 60
+  runs with 30 thumbnails. When downloading through WinHTTP, the plugin is not even loaded. Exceptions
+  that still open through VLC: DASH, RTSP and the like, byte-range and SAMPLE-AES.
+- **Tell VLC which demux to use** (`demuxFor`). When opening something that is not HLS, it tests whether
+  it is DASH, through `libxml`; two simultaneous opens free the same global memory
+  twice and corrupt the heap. That is why an unknown format is captured one at a time, and
+  `MultiPlayer` spaces out the opening of non-HLS channels (one at a time, at most 2 s each).
 
-### Queda do VLC em HTTPS (contornada)
+### VLC crash over HTTPS (worked around)
 
-- **Sintoma:** 0xC0000005 em `libgnutls_plugin.dll` com canal tocando.
-- **Causa** (3.0.21 e 3.0.24): TLS False Start. Em servidor **TLS 1.2 com HTTP/2**, a thread
-  de envio do VLC começa antes de a negociação terminar; a de recepção a conclui por
-  `gnutls_handshake`, que zera o buffer que está sendo enviado.
-- **Contorno:** a opção de mídia `VlcPlayer::kNoFalseStart` tira ECDHE/DHE, sem os quais não há
-  False Start. Vale também para segmentos e chaves, mesmo em outro servidor. Com 12 canais
-  num servidor local: 5 quedas em 5 sem ela, 0 em 5 com ela.
-- **O que muda na segurança:** ela só retira cifras (de 29 para 10); TLS 1.3 e a verificação do
-  certificado ficam iguais. Em TLS 1.2 perde-se o sigilo futuro.
-- **Quem recusa:** servidor TLS 1.2 que só aceita ECDHE. O VLC registra a recusa e o
-  nome do servidor (`VlcPlayer::tlsRefusalsSince`), e só o canal que depende dele é reaberto: o
-  `MultiPlayer` reabre na hora com a negociação padrão (~1,7 s no total), sem contar como falha,
-  e lembra do servidor até o app fechar. Esses, se usarem HTTP/2, **continuam com o risco antigo**.
-- **Alcance** (200 servidores da iptv-org, 25/12/2026; 187 responderam): 81% são TLS 1.3, sem risco;
-  5% são TLS 1.2 com HTTP/2, e metade deles aceita o contorno. 7% recusam e abrem na 2ª tentativa.
-- Não adianta enfileirar nem espaçar aberturas: a disputa é dentro de uma conexão.
-- **Versão nova do VLC:** rode `tests/player/tls12_server.js` sem o contorno; se 12 canais não
-  derrubarem mais o VLC, a opção pode sair.
+- **Symptom:** 0xC0000005 in `libgnutls_plugin.dll` with a channel playing.
+- **Cause** (3.0.21 and 3.0.24): TLS False Start. On a **TLS 1.2 server with HTTP/2**, VLC's sending
+  thread starts before the handshake is finished; the receiving thread completes it through
+  `gnutls_handshake`, which clears the buffer being sent.
+- **Workaround:** the media option `VlcPlayer::kNoFalseStart` removes ECDHE/DHE, without which there is no
+  False Start. It also applies to segments and keys, even on another server. With 12 channels
+  on a local server: 5 crashes in 5 runs without it, 0 in 5 with it.
+- **Effect on security:** it only removes ciphers (from 29 to 10); TLS 1.3 and certificate
+  verification stay the same. On TLS 1.2, forward secrecy is lost.
+- **Who refuses:** a TLS 1.2 server that only accepts ECDHE. VLC records the refusal and the
+  server name (`VlcPlayer::tlsRefusalsSince`), and only the channel that depends on it is reopened:
+  `MultiPlayer` reopens it at once with the default negotiation (~1.7 s in total), without counting it as a failure,
+  and remembers the server until the app closes. If these servers use HTTP/2, they **still carry the old risk**.
+- **Reach** (200 servers from iptv-org, December 25, 2026; 187 answered): 81% are TLS 1.3, with no risk;
+  5% are TLS 1.2 with HTTP/2, and half of those accept the workaround. 7% refuse it and open on the 2nd attempt.
+- Queuing or spacing out the opens does not help: the race is inside a single connection.
+- **New VLC version:** run `tests/player/tls12_server.js` without the workaround; if 12 channels no longer
+  crash VLC, the option can be removed.
 
-`PlaybackQueue` não é usado por ninguém (sobrou do DFTwitchStream).
+`PlaybackQueue` is not used by anything (left over from DFTwitchStream).
 
-### Espera das threads do VLC (`VlcWaitFix`)
+### VLC thread waits (`VlcWaitFix`)
 
-- **Sintoma:** CPU alta e muito variável com vários canais, mesmo com a placa decodificando.
-  Com 16 canais, mais de 100 mil trocas de contexto por segundo.
-- **Causa** (3.0.21 e 3.0.24): ao carregar, a `libvlccore.dll` procura `WaitOnAddress` em
-  `kernel32.dll`, mas a função fica em `kernelbase.dll`. Sem achá-la, usa uma emulação para o
-  Windows 7: 32 filas para todas as threads do processo, e cada aviso acorda a fila inteira.
-- **Correção:** `useNativeVlcWaits` troca em memória os três ponteiros internos (acordar uma,
-  acordar todas, esperar) pelas funções do Windows. O arquivo e a assinatura não mudam. Só age na
-  3.0.24 oficial e se o formato conferir por inteiro; senão nada muda e o log diz por quê.
-- **Quando chamar:** com a `libvlccore.dll` recém-carregada e antes de qualquer instância do
-  libVLC. Uma thread que já esperasse pela emulação ficaria presa.
-- **Por que não basta fazer a busca dar certo:** nesse caminho a inicialização do VLC chama um
-  ponteiro que só a emulação preenche, e a DLL nem carrega.
-- **Medido** (i7-3770, RTX 3060, app com 16 canais, 4 rodadas alternadas): 38% de CPU na 1.4.0
-  (31 a 51%) e 14% na 1.5.0 (12 a 16%); trocas de contexto, de 275 mil para 10 mil por segundo.
-- **Desligar:** `--vlc-original-waits`.
-- **Versão nova do VLC:** a correção fica inativa. Para saber se ainda é preciso, rode
-  `PlayerSmoke grid` com 16 canais e veja se a CPU continua alta e variável.
+- **Symptom:** high and very variable CPU use with several channels, even with the graphics card decoding.
+  With 16 channels, more than 100 thousand context switches per second.
+- **Cause** (3.0.21 and 3.0.24): when it loads, `libvlccore.dll` looks for `WaitOnAddress` in
+  `kernel32.dll`, but the function is in `kernelbase.dll`. Not finding it, it uses an emulation meant for
+  Windows 7: 32 queues for all the threads of the process, and every wake-up wakes the whole queue.
+- **Fix:** `useNativeVlcWaits` replaces, in memory, the three internal pointers (wake one,
+  wake all, wait) with the Windows functions. The file and its signature do not change. It only acts on the
+  official 3.0.24, and only if the layout matches completely; otherwise nothing changes and the log says why.
+- **When to call it:** with `libvlccore.dll` just loaded and before any libVLC
+  instance. A thread already waiting through the emulation would be stuck.
+- **Why making the lookup succeed is not enough:** on that path, VLC's initialization calls a
+  pointer that only the emulation fills in, and the DLL does not even load.
+- **Measured** (i7-3770, RTX 3060, app with 16 channels, 4 alternating runs): 38% CPU in 1.4.0
+  (31 to 51%) and 14% in 1.5.0 (12 to 16%); context switches, from 275 thousand to 10 thousand per second.
+- **Turn it off:** `--vlc-original-waits`.
+- **New VLC version:** the fix becomes inactive. To find out whether it is still needed, run
+  `PlayerSmoke grid` with 16 channels and see whether CPU use is still high and variable.
 
-### Testes (`tests/player/`)
+### Audio for the subtitles (`AudioTap`)
 
-Som se confere pelo som: `SoundCheck` (por mídia) e `PlayerSmoke sound` (volume, troca,
-mudo, reconexão, qualidade, sem instante mais alto) gravam só o áudio do próprio processo. Estado de faixa não prova que saiu som.
+- **What it does:** delivers the decoded sound of the selected channel, before volume and mute, without
+  a second connection. `MultiPlayer::setAudioTap(bool)` turns it on and off; the consumer reads with
+  `AudioTap::instance().read()`, from its own thread.
+- **How:** a plugin of ours (`plugins/audio_filter/libdfiptv_tap_plugin.dll`, source
+  `AudioTapPlugin.cpp`, LGPL) joins each player's audio chain and returns the same block
+  untouched. Turning it on or off and switching channels only changes which player is copied: nothing reconnects.
+- **Attached per player:** libVLC creates an empty `audio-filter` option in each player, which
+  hides the one from `libvlc_new`. That is why `AudioTap::attach` fills it in before playback.
+- **Source:** `source()` is already the new one when `select()`, `open()` or `close()` returns, and it is never
+  repeated; 0 = none. Switching empties the queue. That is why `m_selected` only changes in `setSelected()`.
+- **Lead time:** `pts` is the time at which the block will be heard, on the `now()` clock. On live channels it arrives
+  about 1.3 s ahead; VLC limits it to 2 s (`AOUT_MAX_PREPARE_TIME`), and a larger cache does not change
+  that. Right after opening or stalling, the lead time is almost zero.
+- **Slow reader:** the queue holds 10 s and drops the oldest; the sound never waits. The block
+  following a loss, a reconnection or a jump comes with `restart`.
+- **Restarts on live channels:** they come from the broadcaster delivering data late; the sound cuts out just the same without the plugin.
+  On the channel measured (A Haber, HLS), VLC's reserve was 1.1 s, and `network-caching` of 4 and 8 s and
+  `adaptive-livedelay` of 10 s did not change it. Without `clock-jitter=0` it grew to 3.2 s, but with
+  more cuts at the start (one run). Left as it is (December 27, 2026).
+- **Lifetime:** `AudioTap` is never destroyed, and the plugin only compares the player's address, never
+  accesses it. Closing a channel or the app with the mode turned on is safe.
+- **Without the plugin:** the app plays normally and `available()` returns `false`.
+- **VLC 3.x only:** the plugin uses that version's internal API. It is not in `vlc/plugins.txt`, which is the
+  list for the VLC package.
 
-`PlayerSmoke` tem `CMakeLists.txt` próprio e se compila fora do projeto. Modos: `ui`,
-`first`, `net`, `sound`, `quality`, `load`, `loop`, `crash`, `crashplay`, `thumbs`,
-`grid` (custo da grade), `options` (trocas com canais abertos) e `cycles` (acusa player preso); uso no topo
-do `.cpp`. Copie os plugins preservando a data (`cp -a`): com `plugins.dat` vencido o
-libVLC leva vários segundos para iniciar.
+### Subtitle engine (`src/subtitles/`)
+- **Path:** `SubtitleService` (in the app) reads `AudioTap` and talks through pipes to `dfiptv-legenda.exe`, which loads the speech
+  model and starts llama.cpp's own `llama-server.exe` for the translation. App and helper must have the same `kProtocol`. No subtitle text goes to the log.
+- **Translation server (`helper/Server.h`):** a separate process, so its version can change without depending on the structures in `llama.h`, and
+  so any model works: the request uses the chat format inside the model file. It listens only on 127.0.0.1, on a random port, with a new key each time;
+  the helper checks that the port belongs to the process it started. Job objects close it with the helper or the app, even after a crash.
+  `--cache-ram 0` is required: by default it would keep up to 8 GB of old requests in RAM. The answer is streamed because that is how
+  the server notices a cancellation at once.
+- **The person's own models (`ModelFile.h`, `helper/Trial.h`):** the header of the `.gguf` says whether it fits; then the helper opens everything as in
+  real use and runs a short test (three sentences, or a sentence spoken by the Windows voice). Only what passes replaces the current one.
+  Speech needs a model that NeMo-Speech.cpp runs live (`rnnt` with `cache_supported`). A file that disappears or stops opening
+  falls back to the default. The choices are in `%LOCALAPPDATA%\DFiptvPlayer\legenda.json`; the files are not copied.
+- **Newer llama.cpp (`LlamaUpdate.h`):** only when the person clicks. Official repository, SHA256 published by GitHub, test, and only then it is used. It does not use
+  `/releases/latest`, which has no Windows zip. Speech always uses the package's version, the only one tested with NeMo's module.
+- **File names in any language:** NeMo opens the model by its ANSI name, so `res/legenda.manifest` makes ANSI mean UTF-8 in the helper.
+- **Text that does not move:** the new translation continues from what has already been shown. Translating the whole sentence at the end would change
+  words already read in 19 of 33 sentences, with no clear gain.
+- **Busy graphics card:** `Stats::behind` stays on for 10 s when part of the speech was not captioned.
+- **Graphics card memory:** subtitles only start with 806 MB free beyond the size of the two models (2.8 GB with the default ones); otherwise, `subtitles.error.memory`, and the channels keep playing. Vulkan does not
+  subtract what other programs use, so `helper/GpuMemory.h` reads the Windows counter (adds about 1.4 s to the startup).
+  If that fails, Vulkan's number is used.
+- **Known limit, PC memory:** the two processes use about 1 GB of RAM, but in 1.6.0, with only the helper, about 7.7 GB were committed, which count towards the
+  Windows limit (RAM plus page file). On an 8 GB PC with a small or disabled page file, subtitles may not start. Not tested.
+
+### Tests (`tests/player/`)
+
+Sound is checked by its sound: `SoundCheck` (per medium) and `PlayerSmoke sound` (volume, switching,
+mute, reconnection, quality, no louder instant) record only the audio of their own process. The state of a track does not prove that sound came out.
+
+`PlayerSmoke` has its own `CMakeLists.txt` and is built outside the project. Modes: `ui`,
+`first`, `net`, `sound`, `tap` (audio for the subtitles), `toggle` (switches graphics card/CPU with channels open), `quality`, `load`, `loop`, `crash`, `crashplay`, `thumbs`,
+`grid` (cost of the grid), `options` (changes with channels open) and `cycles` (reports a stuck player); usage at the top
+of the `.cpp`. Copy the plugins preserving their dates (`cp -a`): with an outdated `plugins.dat`,
+libVLC takes several seconds to start.
 
 ---
 
 ## 7. UI (`src/ui/`)
 
-| Arquivo | Estado | Responsabilidade |
+| File | Status | Responsibility |
 |---|---|---|
-| `MainView` | pronto | Raiz do conteúdo: Playlists, Player, Favoritos e Config. |
-| `PlaylistPanel` | pronto | Lista playlists salvas; adicionar por arquivo ou URL; remover; escolher a ativa; conduz a checagem. |
-| `ChannelBrowser` | pronto | Filtro TV/Rádio; categorias (`group`) à esquerda; lista de canais com busca; checkbox de seleção múltipla; estrela de favorito. Botão **Abrir selecionados** chama `MultiPlayer::open` para cada um. |
-| `FavoritesView` | pronto | Aba Favoritos: lista de `FavoritesStore`; abrir e desfavoritar. |
-| `Theme`, `Fonts`, `TextureCache` | herdados | Cores, fontes, miniaturas de logo (cache de texturas). |
+| `MainView` | ready | Root of the content: Playlists, Player, Favorites and Settings. |
+| `PlaylistPanel` | ready | Lists the saved playlists; add from a file or URL; remove; choose the active one; runs the check. |
+| `ChannelBrowser` | ready | TV/Radio filter; categories (`group`) on the left; channel list with search; multiple-selection checkbox; favorite star. The **Open** button for the selected channels calls `MultiPlayer::open` for each one. |
+| `FavoritesView` | ready | Favorites tab: list from `FavoritesStore`; open and remove from favorites. |
+| `SubtitleView` | ready | Draws the subtitles: fixed strip below the videos in the Grid, box over the video in Tabs and full screen. The text comes ready from `SubtitleService`. |
+| `SubtitleModels` | ready | "Models" in Settings: choose a translation or speech model and update llama.cpp. It only draws and passes the clicks on; `SubtitleService` checks, tests and stores. |
+| `SubtitleFlow` | ready | Logic of the running text in the Grid strip: two lines that fill up to the end, without moving words already shown. No ImGui. |
+| `Theme`, `Fonts`, `TextureCache` | inherited | Colors, fonts, logo thumbnails (texture cache). |
 
-**Barra de controles** (`MainView::drawControlBar`): uma só, embaixo dos vídeos, em Grade e em Abas. É ImGui na
-própria janela, com espaço reservado, e aparece sempre que há canal aberto. Recarregar, tela cheia e fechar
-agem no canal selecionado; volume e mudo valem para o app inteiro. O volume (0 a 100) fica em `config.json`
-(`"volume"`) e mexer nele tira do mudo. As dicas abrem dentro da barra, porque acima dela o vídeo as cobriria.
+**Control bar** (`MainView::drawControlBar`): a single one, below the videos, in Grid and in Tabs. It is ImGui in the
+window itself, with reserved space, and appears whenever a channel is open. Reload, full screen and close
+act on the selected channel; volume and mute apply to the whole app. The volume (0 to 100) is stored in `config.json`
+(`"volume"`), and changing it unmutes. The tooltips open inside the bar, because above it the video would cover them.
 
-- **Tela cheia:** a mesma barra, por 2,5 s depois do último movimento do mouse. A janela nativa do vídeo cobre o
-  que o ImGui desenha, então `cutVideo` recorta a faixa de baixo dela (`SetWindowRgn`) enquanto a barra aparece.
-- **Canal selecionado na Grade:** contorno vermelho de 3 px (`col::kRing`), no espaço entre as células
-  (`MultiPlayer::setCellGap`). Em Abas e em tela cheia não há contorno.
+- **Full screen:** the same bar, for 2.5 s after the last mouse movement. The native video window covers what
+  ImGui draws, so `cutVideo` cuts off its bottom strip (`SetWindowRgn`) while the bar is showing.
+- **Selected channel in the Grid:** 3 px red outline (`col::kRing`), in the gap between the cells
+  (`MultiPlayer::setCellGap`). There is no outline in Tabs or in full screen.
 
-**Idiomas** (`src/core/I18n.h`): pt, en, es, fr, de, it, tr, ru e zh, um arquivo por idioma em
-`src/core/lang/`, compilados no executável. Começa no idioma do Windows (ou inglês) e muda em Config.
-Texto de tela só por chave. O instalador é à parte e fala só pt e en.
+**Languages** (`src/core/I18n.h`): pt, en, es, fr, de, it, tr, ru and zh, one file per language in
+`src/core/lang/`, compiled into the executable. Starts in the Windows language (or English) and can be changed in Settings.
+Screen text only through keys. The installer has its own table (`installer/src/texts.inc`), in pt, en, zh and ru.
 
-**Checar playlist** (`src/checker/`): testa todos os canais, inclusive os escondidos. Os fora do ar são
-escondidos (`PlaylistStore::setHidden`), os que voltaram reaparecem e os incertos ficam como estavam.
-Cancelada ou interrompida por falta de internet, não esconde nada. "Restaurar" traz todos de volta.
+**Check playlist** (`src/checker/`): tests every channel, including the hidden ones. Those off the air are
+hidden (`PlaylistStore::setHidden`), those that came back reappear, and the uncertain ones stay as they were.
+If cancelled or stopped by a lack of internet, it hides nothing. "Restore" brings them all back.
 
-`App` expõe `post(fn)` (volta para a thread de UI) e `runAsync(fn)` (trabalho de
-fundo, ex.: baixar playlist). Nunca tocar em ImGui fora da thread de UI.
+`App` exposes `post(fn)` (returns to the UI thread) and `runAsync(fn)` (background
+work, e.g. downloading a playlist). Never touch ImGui outside the UI thread.
 
 ---
 
-## 8. Divisão de trabalho
+## 8. Layer responsibilities
 
-| Sessão | Entrega | Arquivos que possui |
+| Layer | Provides | Files |
 |---|---|---|
-| **Base** (esta) | Projeto compila, janela vazia, camadas e contratos | tudo acima |
-| **parser/storage** | `parseM3u`, `loadPlaylist`, `guessType`; `PlaylistStore`, `FavoritesStore` | `src/parser/*`, `src/storage/*` |
-| **VLC** | `MultiPlayer` completo; remoção do referrer Twitch no `VlcPlayer::Options`; grade de players | `src/player/MultiPlayer.*`, ajustes em `src/player/Vlc*` |
-| **interface** | `MainView` com abas, `PlaylistPanel`, `ChannelBrowser`, `FavoritesView`; integração com storage/parser/player | `src/ui/*` (exceto `Theme`, `Fonts`, `TextureCache`), `src/app/App.*` (somente para ligar painéis) |
+| **Base** | App window and lifecycle, utilities, models, layers and contracts | `src/main.cpp`, `src/app/*`, `src/core/*`, `src/models/*`, `Theme`, `Fonts` and `TextureCache` in `src/ui/` |
+| **Parser and storage** | `parseM3u`, `loadPlaylist`, `guessType`; `PlaylistStore`, `FavoritesStore` | `src/parser/*`, `src/storage/*` |
+| **Player** | `MultiPlayer`; `VlcPlayer::Options` without the Twitch referrer; grid of players | `src/player/MultiPlayer.*`, `src/player/Vlc*` |
+| **Subtitles** | `SubtitleService`: state, current caption and target language; starts and stops the helper `dfiptv-legenda.exe`, which recognizes and translates the speech | `src/subtitles/*`, including `helper/` |
+| **Interface** | `MainView` with tabs, `PlaylistPanel`, `ChannelBrowser`, `FavoritesView`, `SubtitleView`; integration with storage/parser/player/subtitles | `src/ui/*` (except `Theme`, `Fonts`, `TextureCache`); `src/app/App.*` only to connect the panels |
 
-Ordem sugerida: parser/storage e VLC em paralelo; interface depois, usando as
-interfaces deste documento. (Divisão original; todas as entregas estão prontas.)
+Parser/storage, player and subtitles do not depend on each other; the interface uses them through their public headers.
+It also connects `AudioTap` (player) to the `AudioInput` of `SubtitleService`.
 
 ---
 
-## 9. Build, testes e instalador
+## 9. Build, tests and installer
 
-Um único script faz tudo:
+A single script does everything:
 
 ```powershell
-.\build.bat      # configura + compila Release, roda testes, gera dist\
+.\build.bat      # configures + builds Release, runs tests, creates dist\
 ```
 
-Resultado: `dist\DFiptvPlayer-<versao>-setup.exe` (~1,8 MB).
+Result: `dist\DFiptvPlayer-<version>-setup.exe` (about 2.5 MB).
 
-- `build.bat` acha o `vcvars64.bat` sozinho (vswhere, depois caminhos padrão). Usa Ninja; sem Ninja, o gerador do Visual Studio.
-- Dependências baixadas pelo CMake (`FetchContent`): GLFW 3.4, nlohmann/json 3.11.3, Dear ImGui v1.91.9b-docking, libVLC 3.0.24 (`.7z`, só para headers e import lib). Precisa de internet na primeira configuração.
-- Pós-build de desenvolvimento: copia `libvlc.dll`, `libvlccore.dll` e `plugins/` para `build\bin`, para rodar direto do build.
-- Cada execução recompila tudo: `build.bat` apaga `build\` menos as fontes em `build\_deps\*-src`.
-- Testes: `tests/test_parser_storage.cpp` e `tests/test_checker.cpp`, compilados com `cl` pelo próprio `build.bat`, que para se um falhar.
-- Versão: só em `project(VERSION)` no `CMakeLists.txt`; app, instalador, recursos, manifestos e nome do setup saem dela.
+- `build.bat` finds `vcvars64.bat` by itself (vswhere, then the default paths). It uses Ninja; without Ninja, the Visual Studio generator.
+- Dependencies downloaded by CMake (`FetchContent`): GLFW 3.4, nlohmann/json 3.11.3, Dear ImGui v1.91.9b-docking, libVLC 3.0.24 (`.7z`, only for the headers and import lib). The first configuration needs the internet.
+- Development post-build step: copies `libvlc.dll`, `libvlccore.dll` and `plugins/` to `build\bin`, so the app runs straight from the build.
+- Every run rebuilds everything: `build.bat` deletes `build\` except the sources in `build\_deps\*-src`.
+- Tests run by `build.bat`, all at the same time: `tests/test_parser_storage.cpp`, `tests/test_checker.cpp`, `tests/test_i18n.cpp` (same keys in the nine languages, no fixed text on the screens) and `tests/test_subtitles.cpp` (subtitle logic). They are compiled with `cl` by the script itself, which stops without creating the installer unless all four pass.
+- `tests/run_tests.bat` runs the same four on their own, without building the app. It needs the dependencies from an earlier build.
+- Run by hand: the player tests ([`tests/player/`](#tests-testsplayer)) and the installer ones ([Installer languages and options](#installer-languages-and-options)).
+- Version: only in `project(VERSION)` in `CMakeLists.txt`; the app, installer, resources, manifests and setup file name all take it from there.
 
-### Instalador (`installer/`)
+### Installer (`installer/`)
 
-- `dfiptv-pack` anexa `dist`-staging ao stub `dfiptv-setup.exe`, comprimido com LZMS. O staging contém só `DFiptvPlayer.exe`, `assets/`, README e LICENSE.
-- Durante a instalação, `installer/src/VlcRuntime.cpp` baixa `https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/vlc-3.0.24-win64.zip` (WinHTTP, progresso, 3 tentativas, cancelamento), confere o SHA256 fixo `fcf30850…a6323` (o publicado pela VideoLAN), extrai com `tar.exe` e copia `libvlc.dll`, `libvlccore.dll`, `vlc-cache-gen.exe` e `plugins\`. Em seguida o `vlc-cache-gen` gera `plugins\plugins.dat`, e são criados os atalhos e o desinstalador.
-- Atualização por cima: `vlcRuntimeCurrent` baixa o pacote de novo se `libvlc.dll` e `libvlccore.dll` instaladas não forem exatamente da versão do instalador (3.0.24), mais antigas ou mais novas, ou se faltar arquivo ou plugin da lista branca. A pasta `vlc-update` do 1.4.0 é apagada. O download vem antes da troca dos arquivos do app.
-- Dados do usuário ficam em `%LOCALAPPDATA%\DFiptvPlayer`, fora da pasta instalada; a instalação e a atualização não tocam neles.
-- Para atualizar o libVLC: ler antes "Versão fixa da libVLC"; depois trocar juntos os quatro valores `DFIPTV_VLC_*` no `CMakeLists.txt` (versão, SHA256 do 7z e do zip, tamanho do zip). O instalador os recebe por `generated/VlcVersion.h`.
-- Instalação silenciosa: `DFiptvPlayer-<versao>-setup.exe /S /D=<pasta>`. Se falhar, o motivo vai para `%LOCALAPPDATA%\DFiptvPlayer-setup-error.txt`. Desinstalar: `uninstall.exe /uninstall /S`.
-- FFmpeg não faz parte do produto.
+- `dfiptv-pack` appends the `dist` staging folder to the `dfiptv-setup.exe` stub, compressed with LZMS. The staging folder contains only `DFiptvPlayer.exe`, `dfiptv-legenda.exe`, `plugins\audio_filter\libdfiptv_tap_plugin.dll`, `assets\`, `licenses\`, `README.md` and `LICENSE`. VLC and the subtitle models are not inside: the installer downloads them.
+- During installation, `installer/src/VlcRuntime.cpp` downloads `https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/vlc-3.0.24-win64.zip` (WinHTTP, progress, 3 attempts, cancellation), checks the fixed SHA256 `fcf30850…a6323` (the one published by VideoLAN), extracts it with `tar.exe` and copies `libvlc.dll`, `libvlccore.dll`, `vlc-cache-gen.exe` and `plugins\`. Then `vlc-cache-gen` generates `plugins\plugins.dat`, and the shortcuts and the uninstaller are created.
+- Updating over an existing version: `vlcRuntimeCurrent` downloads the package again if the installed `libvlc.dll` and `libvlccore.dll` are not exactly the installer's version (3.0.24), whether older or newer, or if a file or an allowlisted plugin is missing. The `vlc-update` folder from 1.4.0 is deleted. The download comes before the app files are replaced.
+- User data is in `%LOCALAPPDATA%\DFiptvPlayer`, outside the install folder; installing and updating do not touch it.
+- To update libVLC: first read [Pinned libVLC version](#pinned-libvlc-version); then change the four `DFIPTV_VLC_*` values in `CMakeLists.txt` together (version, SHA256 of the 7z and of the zip, size of the zip). The installer receives them through `generated/VlcVersion.h`.
+- Silent install: `DFiptvPlayer-<version>-setup.exe /S /D=<folder>`. If it fails, the reason goes to `%LOCALAPPDATA%\DFiptvPlayer-setup-error.txt`. Uninstall: `uninstall.exe /uninstall /S`.
+- FFmpeg is not part of the product.
 
-## 10. Convenções
+## 10. Conventions
 
-- Namespace: `dfiptv` (camadas: `dfiptv::models`, `dfiptv::parser`, `dfiptv::storage`, `dfiptv::player`, `dfiptv::ui`).
-- Textos da UI em português; identificadores e comentários de código em inglês ou português, sem misturar dentro do mesmo arquivo.
-- Stubs marcados com `// STUB:` no topo do `.cpp`. Quem implementa remove o marcador.
-- Não adicionar código de Twitch. Não alterar `projetoDFTwitchStream`.
+- Namespace: `dfiptv` (layers: `dfiptv::models`, `dfiptv::parser`, `dfiptv::storage`, `dfiptv::player`, `dfiptv::ui`).
+- UI texts come from `src/core/lang/*.inc`, in nine languages, always through a key and never written directly in the code (`tests/test_i18n.cpp` checks this). Code identifiers and comments in English or Portuguese, without mixing them in the same file.
+- Stubs marked with `// STUB:` at the top of the `.cpp`. Whoever implements one removes the marker.
+- Do not add Twitch code.
 
-### Plugins da libVLC (lista branca)
+### libVLC plugins (allowlist)
 
-- `vlc/plugins.txt` é a única lista. CMake gera `build\generated\VlcPlugins.h` a partir dela; o instalador a embute, e o build de desenvolvimento copia só esses plugins para `build\bin\plugins`.
-- O pacote 3.0.21 tem 367 plugins (132 MB). A lista branca tem 89; em 24/12/2026, com 83, instalados, plugins + `plugins.dat` somam 36,1 MB.
-- Cobertura testada com `tests/player/PluginCheck.cpp` (ver `tests/player/README.txt`): ts, mkv, avi, mpg, mp4, mp3, aac, HLS, DASH, HTTP/HTTPS MP4 e miniaturas PNG, tanto no build de desenvolvimento quanto na instalação.
-- **Conversores de áudio são obrigatórios** (`speex_resampler`, `*_channel_mixer`). Sem eles o VLC decodifica, mas o som de 44,1 kHz sai mudo numa placa de 48 kHz. O PluginCheck não percebe; use `tests/player/SoundCheck.cpp`, que mede o som emitido.
-- RTMP: não verificado. Não há plugin dedicado no pacote, mas o avcodec chegou a tentar a conexão num teste e o servidor não respondeu.
-- RTSP: o plugin live555 está na lista, mas nenhum servidor RTSP público respondeu a partir desta rede durante os testes; ficou sem verificação.
+- `vlc/plugins.txt` is the only list. CMake generates `build\generated\VlcPlugins.h` from it; the installer embeds it, and the development build copies only those plugins to `build\bin\plugins`.
+- The 3.0.21 package has 367 plugins (132 MB). The allowlist has 89; on December 24, 2026, with 83, once installed, plugins + `plugins.dat` add up to 36.1 MB.
+- Coverage tested with `tests/player/PluginCheck.cpp` (see `tests/player/README.txt`): ts, mkv, avi, mpg, mp4, mp3, aac, HLS, DASH, HTTP/HTTPS MP4 and PNG thumbnails, both in the development build and in the installed app.
+- **Audio converters are required** (`speex_resampler`, `*_channel_mixer`). Without them VLC decodes, but 44.1 kHz sound comes out silent on a 48 kHz sound card. PluginCheck does not notice; use `tests/player/SoundCheck.cpp`, which measures the sound produced.
+- RTMP: not verified. The package has no dedicated plugin, but avcodec did try to connect in one test and the server did not answer.
+- RTSP: the live555 plugin is on the list, but no public RTSP server answered from the test network; it was left unverified.
 
-### Versão fixa da libVLC
+### Automatic subtitles package (`installer/src/SubtitlePack`)
 
-- O app usa sempre a libVLC 3.0.24 da própria pasta. Não procura, não baixa e não troca versões (o atualizador do 1.4.0 foi retirado a pedido do usuário).
-- **Trocar a versão do VLC exige rever antes a correção de desempenho do player, feita para a 3.0.24 exata.** Só depois troque os quatro valores `DFIPTV_VLC_*`.
-- `loadVlc()` (`src/core/VlcLoader`) carrega `libvlccore.dll` e depois `libvlc.dll` por caminho completo, no começo do `main`. Nada pode chamar a libVLC antes disso. Uma pasta `vlc-update` antiga é ignorada pelo app e apagada pelo instalador e pelo desinstalador.
-- O exe liga `libvlc.dll` com delay-load. O `libvlc.lib` do SDK não serve para isso, por isso o CMake gera outro.
+- **Who downloads it:** the installer, never the app. The list is in `src/subtitles/PackItems.h` (fixed URL, version, size and SHA256), used
+  by both; the app only calls `packReady(exe folder)` and `itemDir(exe folder, id)`.
+- **Folder:** `<app folder>\legendas\<id>\`; the version is part of the `id`. The download goes to `baixando\<id>.part`; after the
+  SHA256 check it is assembled in `<id>.tmp` and only then gets its final name. New version: downloads only what changed and deletes the old one at the end.
+- **Zips:** only what is in `keep` is extracted. NeMo's `ggml*.dll` and `llama.dll` are left out: they require AVX2. The llama.cpp ones have
+  one variant per processor and serve both.
+- **Audio plugin:** `libdfiptv_tap_plugin.dll` (target `dfiptv_tap`) is ours and ships inside the installer, in
+  `plugins\audio_filter`. It is not in `vlc/plugins.txt`. It is written after old plugins are cleaned up and before `plugins.dat`.
+- **Helper:** `dfiptv-legenda.exe` (target of the same name, `src/subtitles/helper/`) sits next to the app and ships inside the installer.
+  The installer closes the one in its own folder when updating and uninstalling. It takes ~0.5 s to give back the graphics card memory; `closeHelper` waits until the files are free. Always `/MT`.
+  It does the same with the translation server that the helper starts (`llama-server.exe`), but only in `legendas\<id>\` and in
+  `%LOCALAPPDATA%\DFiptvPlayer\llama\<version>\`: chosen by path, because the person may have a llama.cpp of their own.
+- **Order:** app, VLC and registry first, subtitles last. If the subtitles fail or are cancelled, the app stays installed.
+- **Updating:** what is already there is checked by SHA256 and not downloaded again. Unticking the option does not delete it.
+- **Dropped connection:** continues from where it stopped, even after the installer is closed. With no progress, it tries 5 more times (2, 5, 10, 20 and
+  30 s) and stops with the reason. A watchdog (`Watchdog.h`, also used for the VLC download) shows a message on
+  screen after 5 s without a single byte and drops the connection after 30 s: WinHTTP's time limits do not cover everything, and a stalled read ignores
+  Cancel.
+- **Network:** follows redirects only over https. A size different from the expected one (a network's sign-in page) does not touch what
+  has already been downloaded.
+- **Uninstalling:** always deletes `legendas`, the llama.cpp versions downloaded in the app (`%LOCALAPPDATA%\DFiptvPlayer\llama`) and the thumbnails in `%TEMP%\DFiptvPlayer\thumbs`; playlists, favorites and settings only if the person chooses to.
+
+### Installer languages and options
+
+- Texts only in `installer/src/texts.inc`, one column per language. New language: one column, one value in `Lang` and one line in
+  `kLangs` (`Texts.h`), and one block in `setup.rc`. Questions use `ask()`: MessageBox shows its buttons in the Windows language.
+- Starts in the language from the app's `config.json`, if it is one of the four; otherwise in the Windows one; otherwise in English. On a new install, the
+  language chosen by hand (or with `/LANG`) becomes the app's; if there is already a `config.json` or `playlists.json`, nothing changes. The
+  uninstaller uses `SetupLanguage`, from the uninstall key.
+- `/S` silent, `/D=<folder>`, `/LANG=pt|en|zh|ru`, `/SUBTITLES=yes|no` (silent without it: only checks or continues what is already
+  in the folder). Exit code: 0 success, 1 not installed, 3 installed without the subtitles.
+- **Tests, without internet:** configure with `-DDFIPTV_SETUP_TEST=ON` in a separate folder (never publish that exe) and run
+  `tests/installer/run_setup_tests.py` (`funcional` for the functional tests, or `telas`, which saves an image of each screen). The download on its own:
+  `tests/subtitles/build_harness.bat <folder>` and `run_pack_tests.py`.
+
+### Pinned libVLC version
+
+- The app always uses libVLC 3.0.24 from its own folder. It does not look for, download or switch versions (the 1.4.0 updater was removed).
+- **Changing the VLC version requires first reviewing the player's performance fix, made for exactly 3.0.24** (see [VLC thread waits](#vlc-thread-waits-vlcwaitfix)). Only then change the four `DFIPTV_VLC_*` values.
+- `loadVlc()` (`src/core/VlcLoader`) loads `libvlccore.dll` and then `libvlc.dll` by full path, at the start of `main`. Nothing may call libVLC before that. An old `vlc-update` folder is ignored by the app and deleted by the installer and the uninstaller.
+- The exe links `libvlc.dll` with delay-load. The SDK's `libvlc.lib` does not work for that, so CMake generates another one.
