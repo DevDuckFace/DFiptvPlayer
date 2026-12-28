@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/be4706be-22f5-49fa-a846-89bef32da56a
+
 # DFiptvPlayer
 
 IPTV player for Windows 10 and 11 (64-bit). Version 1.7.0.
