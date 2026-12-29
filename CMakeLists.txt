@@ -1,7 +1,7 @@
 ﻿cmake_minimum_required(VERSION 3.21)
 
 project(DFiptvPlayer
-        VERSION 1.7.0
+        VERSION 1.9.0
         DESCRIPTION "IPTV playlist player (M3U/M3U8) with multi-window VLC playback"
         LANGUAGES C CXX)
 
@@ -181,7 +181,10 @@ set(DFIPTV_SOURCES
     src/ui/TextureCache.cpp
     src/ui/MainView.cpp
     src/ui/SubtitleView.cpp
+    src/ui/SubtitleLook.cpp
+    src/ui/CaptionCanvas.cpp
     src/ui/SubtitleModels.cpp
+    src/ui/SubtitleSpeech.cpp
     src/ui/PlaylistPanel.cpp
     src/ui/ChannelBrowser.cpp
     src/ui/FavoritesView.cpp)

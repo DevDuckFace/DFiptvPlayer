@@ -2,7 +2,7 @@
 
 IPTV player for Windows, derived from DFTwitchStream. Same technical base: C++20, Win32,
 GLFW + OpenGL 3.3, Dear ImGui (docking, v1.91.9b), libVLC 3.0.24 embedded in-process,
-nlohmann/json. Current version: 1.7.0.
+nlohmann/json. Current version: 1.9.0.
 
 This document is the contract between the layers. Each layer has a clear boundary:
 code outside it only uses the public interface described here.
@@ -56,7 +56,7 @@ Dependency rules (do not break them):
 | `src/player/` | `VlcPlayer`, `VideoSurface`, `PlaybackQueue` (reused from the original) + `MultiPlayer`, `ThumbnailService`, `AudioTap` (sound for the subtitles), `VlcWaitFix` | ready |
 | `src/subtitles/` | `SubtitleService` (automatic subtitles), logic for sentences, language and timing, `PackItems.h` (what the installer downloads); `helper/` is the separate program `dfiptv-legenda.exe`, with the headers of NeMo-Speech.cpp | ready |
 | `src/checker/` | `ChannelChecker` — tests the channels of a playlist ("Check playlist") | ready |
-| `src/ui/` | `Theme`, `Fonts`, `TextureCache` (base); `MainView`, `PlaylistPanel`, `ChannelBrowser`, `FavoritesView`, `SubtitleView`, `SubtitleModels` | ready |
+| `src/ui/` | `Theme`, `Fonts`, `TextureCache` (base); `MainView`, `PlaylistPanel`, `ChannelBrowser`, `FavoritesView`, `SubtitleView`, `SubtitleLook`, `CaptionCanvas`, `SubtitleModels` | ready |
 | `assets/` | title bar icon (`duck.png`) and `app.ico` | inherited |
 | `res/` | `app.rc`, manifest, executable icon; `legenda.rc` and `legenda.manifest` (version information and UTF-8 of `dfiptv-legenda.exe`) | ready |
 | `installer/` | Installer and uninstaller: wizard in four languages (`setup.cpp`), packing tool (`pack.cpp`), download of VLC (`VlcRuntime`, `VlcPackage`) and of the automatic subtitles (`SubtitlePack`) | ready |
@@ -290,15 +290,27 @@ card and per frame. A request goes through:
   the server notices a cancellation at once.
 - **The person's own models (`ModelFile.h`, `helper/Trial.h`):** the header of the `.gguf` says whether it fits; then the helper opens everything as in
   real use and runs a short test (three sentences, or a sentence spoken by the Windows voice). Only what passes replaces the current one.
-  Speech needs a model that NeMo-Speech.cpp runs live (`rnnt` with `cache_supported`). A file that disappears or stops opening
+  Speech needs a model that NeMo-Speech.cpp runs live (`rnnt` with `cache_supported`) or a Qwen3-ASR one. A file that disappears or stops opening
   falls back to the default. The choices are in `%LOCALAPPDATA%\DFiptvPlayer\legenda.json`; the files are not copied.
+- **Two speech engines** share the `Ear` interface (`helper/Speech.h`): `Speech` (NeMo-Speech.cpp, Nemotron, the default, live) and `ChunkSpeech`
+  (`helper/ChunkSpeech.h`, Qwen3-ASR in a second `llama-server.exe`, only for models the person chose).
+- **`ChunkSpeech`** sends the current phrase again every 0.64 s or at a short pause. `SpeechCutter.h` decides when to send and where a phrase ends (0.5 s
+  pause, or the quietest point after 11 s). The last two words are held back; all but the last six go back to the model as the start of its answer.
+- **Companion file:** a Qwen3-ASR model needs its mmproj file. `ModelFile` matches the two by content (type and width of the audio projector). It is looked
+  for in the model's folder; if it is not there, the state is `NeedsCompanion` and the person points to it. Both paths go to `legenda.json` (`speech.mmproj`).
+- **TinyASR (optional, GPL-3.0-or-later):** a separate program, `dfiptv-tinyasr.exe`, with its source in `tinyasr/`. It runs on the processor and talks to
+  the helper only through anonymous pipes; the protocol is in `tinyasr/README.md`. Neither side includes the other's headers. `TinyPacks.h` has the fixed
+  name, size and SHA256 of everything the app may download: the program, from this project's GitHub releases, and the packs, from Hugging Face at a fixed
+  revision. Nothing is downloaded without a click. Everything is in `%LOCALAPPDATA%\DFiptvPlayer\tinyasr`: the program in `1\`, the packs in `modelos\`.
 - **Newer llama.cpp (`LlamaUpdate.h`):** only when the person clicks. Official repository, SHA256 published by GitHub, test, and only then it is used. It does not use
-  `/releases/latest`, which has no Windows zip. Speech always uses the package's version, the only one tested with NeMo's module.
+  `/releases/latest`, which has no Windows zip. The default speech engine always uses the
+  package's version, the only one tested with NeMo's module. Qwen3-ASR runs on the downloaded one too (`RuntimeStatus::speechToo`), so the update is then
+  also tested by listening.
 - **File names in any language:** NeMo opens the model by its ANSI name, so `res/legenda.manifest` makes ANSI mean UTF-8 in the helper.
 - **Text that does not move:** the new translation continues from what has already been shown. Translating the whole sentence at the end would change
   words already read in 19 of 33 sentences, with no clear gain.
 - **Busy graphics card:** `Stats::behind` stays on for 10 s when part of the speech was not captioned.
-- **Graphics card memory:** subtitles only start with 806 MB free beyond the size of the two models (2.8 GB with the default ones); otherwise, `subtitles.error.memory`, and the channels keep playing. Vulkan does not
+- **Graphics card memory:** subtitles only start with 806 MB free beyond the size of the model files (2.8 GB with the default ones), or 1000 MB with an mmproj; otherwise, `subtitles.error.memory`, and the channels keep playing. Vulkan does not
   subtract what other programs use, so `helper/GpuMemory.h` reads the Windows counter (adds about 1.4 s to the startup).
   If that fails, Vulkan's number is used.
 - **Known limit, PC memory:** the two processes use about 1 GB of RAM, but in 1.6.0, with only the helper, about 7.7 GB were committed, which count towards the
@@ -326,8 +338,10 @@ libVLC takes several seconds to start.
 | `ChannelBrowser` | ready | TV/Radio filter; categories (`group`) on the left; channel list with search; multiple-selection checkbox; favorite star. The **Open** button for the selected channels calls `MultiPlayer::open` for each one. |
 | `FavoritesView` | ready | Favorites tab: list from `FavoritesStore`; open and remove from favorites. |
 | `SubtitleView` | ready | Draws the subtitles: fixed strip below the videos in the Grid, box over the video in Tabs and full screen. The text comes ready from `SubtitleService`. |
+| `CaptionCanvas` | ready | Paints the background and the letters of the subtitle in a bitmap with transparency. In the Grid strip and in the sample it becomes a texture; over the video, a layered window. |
+| `SubtitleLook`, `SubtitleStyle` | ready | "Appearance" in Settings: font, bold, size, color and background, with a live sample. |
 | `SubtitleModels` | ready | "Models" in Settings: choose a translation or speech model and update llama.cpp. It only draws and passes the clicks on; `SubtitleService` checks, tests and stores. |
-| `SubtitleFlow` | ready | Logic of the running text in the Grid strip: two lines that fill up to the end, without moving words already shown. No ImGui. |
+| `SubtitleFlow` | ready | Logic of the running text in the Grid, Tabs and full screen: two lines that fill up to the end, without moving words already shown. No ImGui. |
 | `Theme`, `Fonts`, `TextureCache` | inherited | Colors, fonts, logo thumbnails (texture cache). |
 
 **Control bar** (`MainView::drawControlBar`): a single one, below the videos, in Grid and in Tabs. It is ImGui in the
@@ -339,6 +353,11 @@ act on the selected channel; volume and mute apply to the whole app. The volume 
   ImGui draws, so `cutVideo` cuts off its bottom strip (`SetWindowRgn`) while the bar is showing.
 - **Selected channel in the Grid:** 3 px red outline (`col::kRing`), in the gap between the cells
   (`MultiPlayer::setCellGap`). There is no outline in Tabs or in full screen.
+
+**Subtitles over the video:** the native video window covers what ImGui draws, so the subtitle is a child window of the
+main one (`CaptionLayer`, `WS_EX_LAYERED`), placed over the video and transparent to the mouse. It no longer cuts a hole in
+the video window. The style is stored in `config.json` as `"subtitleStyle"` (`font`, `bold`, `size`, `color`,
+`background`); an unknown value falls back to the default.
 
 **Languages** (`src/core/I18n.h`): pt, en, es, fr, de, it, tr, ru and zh, one file per language in
 `src/core/lang/`, compiled into the executable. Starts in the Windows language (or English) and can be changed in Settings.
@@ -427,6 +446,12 @@ Result: `dist\DFiptvPlayer-<version>-setup.exe` (about 2.5 MB).
   The installer closes the one in its own folder when updating and uninstalling. It takes ~0.5 s to give back the graphics card memory; `closeHelper` waits until the files are free. Always `/MT`.
   It does the same with the translation server that the helper starts (`llama-server.exe`), but only in `legendas\<id>\` and in
   `%LOCALAPPDATA%\DFiptvPlayer\llama\<version>\`: chosen by path, because the person may have a llama.cpp of their own.
+  And with `dfiptv-tinyasr.exe`, only in `%LOCALAPPDATA%\DFiptvPlayer\tinyasr\<version>\`.
+- **TinyASR:** not inside the installer. If `dfiptv-tinyasr-1.zip` is next to it, with the size and SHA256 from `src/subtitles/TinyPacks.h`, the installer
+  copies it to `<app>\tinyasr\` (`takeTinyProgram`), and the app uses that copy instead of downloading. Missing or different: it goes on without saying anything.
+  `build.bat tinyasr` calls `tinyasr\build.bat` (needs Rust 1.101+: `DFIPTV_CARGO` or `cargo` in the PATH), copies the `.zip` to `dist\` and shows its SHA256 and size.
+  A new build has a different SHA256: publish the `.zip` that matches `TinyPacks.h`, or change the values there and build the app again. The normal build does
+  not need Rust; it only stops if a `.zip` in `dist\` is not the expected one.
 - **Order:** app, VLC and registry first, subtitles last. If the subtitles fail or are cancelled, the app stays installed.
 - **Updating:** what is already there is checked by SHA256 and not downloaded again. Unticking the option does not delete it.
 - **Dropped connection:** continues from where it stopped, even after the installer is closed. With no progress, it tries 5 more times (2, 5, 10, 20 and
@@ -435,7 +460,7 @@ Result: `dist\DFiptvPlayer-<version>-setup.exe` (about 2.5 MB).
   Cancel.
 - **Network:** follows redirects only over https. A size different from the expected one (a network's sign-in page) does not touch what
   has already been downloaded.
-- **Uninstalling:** always deletes `legendas`, the llama.cpp versions downloaded in the app (`%LOCALAPPDATA%\DFiptvPlayer\llama`) and the thumbnails in `%TEMP%\DFiptvPlayer\thumbs`; playlists, favorites and settings only if the person chooses to.
+- **Uninstalling:** always deletes `legendas`, what was downloaded in the app (`llama` and `tinyasr`, in `%LOCALAPPDATA%\DFiptvPlayer`) and the thumbnails in `%TEMP%\DFiptvPlayer\thumbs`; playlists, favorites and settings only if the person chooses to.
 
 ### Installer languages and options
 

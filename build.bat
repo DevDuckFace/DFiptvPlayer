@@ -3,6 +3,8 @@ rem ===========================================================================
 rem  DFiptvPlayer - build, test and installer in one script.
 rem
 rem    build.bat          clean + configure + build Release, run tests, make dist\ setup
+rem    build.bat tinyasr  only the optional speech program (tinyasr\, GPL, needs Rust);
+rem                       makes dist\dfiptv-tinyasr-1.zip. The normal build does not need it.
 rem
 rem  Result: dist\DFiptvPlayer-<versao>-setup.exe  (the installer, a few MB;
 rem  it downloads libVLC from VideoLAN during setup and checks its SHA256).
@@ -38,6 +40,21 @@ if not defined VCVARS (
 )
 call "%VCVARS%" >nul
 if errorlevel 1 (echo [ERRO] vcvars64.bat falhou & exit /b 1)
+
+rem --- programa opcional TinyASR: nome, SHA256 e tamanho fixos no app ---------
+set "TINYH=%ROOT%src\subtitles\TinyPacks.h"
+if not exist "%TINYH%" (echo [ERRO] falta "%TINYH%" & exit /b 1)
+set "TINYFILE="
+set "TINYSHA="
+set "TINYBYTES="
+for /f "tokens=2 delims==;" %%A in ('findstr /c:"kTinyZip =" "%TINYH%"') do for %%B in (%%A) do set "TINYFILE=%%~B"
+for /f "tokens=2 delims==;" %%A in ('findstr /c:"kTinyZipSha256 =" "%TINYH%"') do for %%B in (%%A) do set "TINYSHA=%%~B"
+for /f "tokens=2 delims==;" %%A in ('findstr /c:"kTinyZipBytes =" "%TINYH%"') do for %%B in (%%A) do set "TINYBYTES=%%~B"
+if not defined TINYFILE (echo [ERRO] nao achei kTinyZip em "%TINYH%" & exit /b 1)
+set "TINYZIP=%DIST%\%TINYFILE%"
+if /i "%~1"=="tinyasr" goto tinyasr
+call :conferir_tinyasr
+if errorlevel 1 exit /b 1
 
 rem --- CMake + generator -----------------------------------------------------
 where cmake >nul 2>&1 || (echo [ERRO] cmake nao esta no PATH & exit /b 1)
@@ -140,4 +157,59 @@ echo.
 echo [OK] Instalador: %SETUP%
 for %%F in ("%SETUP%") do echo      tamanho: %%~zF bytes
 if "%~1"=="" pause
+exit /b 0
+
+rem ===========================================================================
+rem  build.bat tinyasr: programa separado, GPL-3.0-or-later, sem nada do app.
+rem  Rust: variavel DFIPTV_CARGO com o caminho do cargo.exe, ou cargo no PATH.
+rem ===========================================================================
+:tinyasr
+set "TINY=%ROOT%tinyasr"
+set "TINYNEW=%TINY%\out\%TINYFILE%"
+for %%F in (build.bat LICENSE SOURCE.txt tinyasr\Cargo.toml tinyasr\Cargo.lock) do if not exist "%TINY%\%%F" (echo [ERRO] falta "%TINY%\%%F" & exit /b 1)
+rem Pasta do Rust: a que tem bin\cargo.exe. Vazia = o cargo do PATH. TINYASR_LIB = biblioteca ja compilada, sem Rust.
+set "RUSTDIR="
+if defined TINYASR_LIB goto compilar_tinyasr
+if defined DFIPTV_CARGO goto cargo_da_variavel
+where cargo >nul 2>&1 && goto compilar_tinyasr
+echo [ERRO] Rust nao encontrado. Instale em https://rustup.rs ou aponte o cargo.exe:
+echo        set DFIPTV_CARGO=C:\pasta\bin\cargo.exe
+exit /b 1
+:cargo_da_variavel
+if not exist "%DFIPTV_CARGO%" (echo [ERRO] DFIPTV_CARGO aponta para um arquivo que nao existe: "%DFIPTV_CARGO%" & exit /b 1)
+for %%C in ("%DFIPTV_CARGO%") do for %%D in ("%%~dpC..") do set "RUSTDIR=%%~fD"
+if not exist "%RUSTDIR%\bin\cargo.exe" (echo [ERRO] DFIPTV_CARGO precisa terminar em \bin\cargo.exe: "%DFIPTV_CARGO%" & exit /b 1)
+:compilar_tinyasr
+echo.
+echo === Compilando o TinyASR ===
+call "%TINY%\build.bat" "%RUSTDIR%"
+if errorlevel 1 (echo [ERRO] tinyasr nao compilou & exit /b 1)
+if not exist "%TINYNEW%" (echo [ERRO] "%TINYNEW%" nao foi gerado & exit /b 1)
+if not exist "%DIST%" mkdir "%DIST%"
+copy /y "%TINYNEW%" "%TINYZIP%" >nul || (echo [ERRO] nao consegui criar "%TINYZIP%" & exit /b 1)
+call :medir_tinyasr
+echo.
+echo [OK] TinyASR: %TINYZIP%
+echo      SHA256:  %ZIPSHA%
+echo      tamanho: %ZIPBYTES% bytes
+if /i "%ZIPSHA%"=="%TINYSHA%" if "%ZIPBYTES%"=="%TINYBYTES%" exit /b 0
+echo      [AVISO] diferente do que esta em src\subtitles\TinyPacks.h: atualize SHA256 e tamanho la,
+echo              senao o app e o instalador recusam este arquivo.
+exit /b 0
+
+rem O zip e opcional no build normal; se existir, tem de ser o que o app espera.
+:conferir_tinyasr
+if not exist "%TINYZIP%" exit /b 0
+call :medir_tinyasr
+if /i "%ZIPSHA%"=="%TINYSHA%" if "%ZIPBYTES%"=="%TINYBYTES%" (echo [OK] %TINYFILE% confere com o app & exit /b 0)
+echo [ERRO] dist\%TINYFILE% nao e o que o app espera ^(src\subtitles\TinyPacks.h^):
+echo        arquivo: %ZIPSHA% %ZIPBYTES%
+echo        app:     %TINYSHA% %TINYBYTES%
+exit /b 1
+
+:medir_tinyasr
+set "ZIPSHA="
+for /f "skip=1 delims=" %%H in ('certutil -hashfile "%TINYZIP%" SHA256') do if not defined ZIPSHA set "ZIPSHA=%%H"
+set "ZIPSHA=%ZIPSHA: =%"
+for %%F in ("%TINYZIP%") do set "ZIPBYTES=%%~zF"
 exit /b 0
