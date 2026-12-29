@@ -2,7 +2,7 @@
 
 IPTV player for Windows, derived from DFTwitchStream. Same technical base: C++20, Win32,
 GLFW + OpenGL 3.3, Dear ImGui (docking, v1.91.9b), libVLC 3.0.24 embedded in-process,
-nlohmann/json. Current version: 1.9.0.
+nlohmann/json. Current version: 1.10.0.
 
 This document is the contract between the layers. Each layer has a clear boundary:
 code outside it only uses the public interface described here.
@@ -56,7 +56,7 @@ Dependency rules (do not break them):
 | `src/player/` | `VlcPlayer`, `VideoSurface`, `PlaybackQueue` (reused from the original) + `MultiPlayer`, `ThumbnailService`, `AudioTap` (sound for the subtitles), `VlcWaitFix` | ready |
 | `src/subtitles/` | `SubtitleService` (automatic subtitles), logic for sentences, language and timing, `PackItems.h` (what the installer downloads); `helper/` is the separate program `dfiptv-legenda.exe`, with the headers of NeMo-Speech.cpp | ready |
 | `src/checker/` | `ChannelChecker` — tests the channels of a playlist ("Check playlist") | ready |
-| `src/ui/` | `Theme`, `Fonts`, `TextureCache` (base); `MainView`, `PlaylistPanel`, `ChannelBrowser`, `FavoritesView`, `SubtitleView`, `SubtitleLook`, `CaptionCanvas`, `SubtitleModels` | ready |
+| `src/ui/` | `Theme`, `Fonts`, `TextureCache` (base); `MainView`, `PlaylistPanel`, `ChannelBrowser`, `FavoritesView`, `SubtitleView`, `SubtitleLook`, `CaptionCanvas`, `SubtitleCapture`, `SubtitleModels` | ready |
 | `assets/` | title bar icon (`duck.png`) and `app.ico` | inherited |
 | `res/` | `app.rc`, manifest, executable icon; `legenda.rc` and `legenda.manifest` (version information and UTF-8 of `dfiptv-legenda.exe`) | ready |
 | `installer/` | Installer and uninstaller: wizard in four languages (`setup.cpp`), packing tool (`pack.cpp`), download of VLC (`VlcRuntime`, `VlcPackage`) and of the automatic subtitles (`SubtitlePack`) | ready |
@@ -182,6 +182,9 @@ seconds on a server that does not answer.
 - **Graphics card or processor** (`setDecoder`): with `Gpu`, a channel whose format the card refuses uses the CPU
   on its own. In the grid, with the graphics card, each decoder has one thread; if the card refuses and the
   picture is larger than 480p, the channel reopens once with automatic threads. `Status::gpu` and the log say which one is in use.
+  With subtitles on, `MainView` forces `Cpu`, to leave the card to the speech model. With TinyASR, which does not use the card for speech,
+  the choice in Settings stays (`TinyStatus::active`). If TinyASR fails, the default model takes over and the videos go to the processor; the
+  helper waits up to 30 s for the card to have room before sharing the model with the RAM.
 - **Slow internet:** accumulated stalls (5 s, minus 0.1 s per good second)
   lower that channel's cap: 1080, 720, 480, 360. After 5 min without problems it
   tries one step up; if it stalls again within 3 min, the next wait doubles (max. 40 min).
@@ -288,31 +291,52 @@ card and per frame. A request goes through:
   the helper checks that the port belongs to the process it started. Job objects close it with the helper or the app, even after a crash.
   `--cache-ram 0` is required: by default it would keep up to 8 GB of old requests in RAM. The answer is streamed because that is how
   the server notices a cancellation at once.
-- **The person's own models (`ModelFile.h`, `helper/Trial.h`):** the header of the `.gguf` says whether it fits; then the helper opens everything as in
-  real use and runs a short test (three sentences, or a sentence spoken by the Windows voice). Only what passes replaces the current one.
-  Speech needs a model that NeMo-Speech.cpp runs live (`rnnt` with `cache_supported`) or a Qwen3-ASR one. A file that disappears or stops opening
-  falls back to the default. The choices are in `%LOCALAPPDATA%\DFiptvPlayer\legenda.json`; the files are not copied.
-- **Two speech engines** share the `Ear` interface (`helper/Speech.h`): `Speech` (NeMo-Speech.cpp, Nemotron, the default, live) and `ChunkSpeech`
-  (`helper/ChunkSpeech.h`, Qwen3-ASR in a second `llama-server.exe`, only for models the person chose).
-- **`ChunkSpeech`** sends the current phrase again every 0.64 s or at a short pause. `SpeechCutter.h` decides when to send and where a phrase ends (0.5 s
-  pause, or the quietest point after 11 s). The last two words are held back; all but the last six go back to the model as the start of its answer.
-- **Companion file:** a Qwen3-ASR model needs its mmproj file. `ModelFile` matches the two by content (type and width of the audio projector). It is looked
-  for in the model's folder; if it is not there, the state is `NeedsCompanion` and the person points to it. Both paths go to `legenda.json` (`speech.mmproj`).
-- **TinyASR (optional, GPL-3.0-or-later):** a separate program, `dfiptv-tinyasr.exe`, with its source in `tinyasr/`. It runs on the processor and talks to
+- **The person's own models (`ModelFile.h`, `helper/Trial.h`):** there is no list of accepted models. Any `.gguf` that llama.cpp opens can translate, and
+  any that it opens and that can hear can be used for speech; llama.cpp decides. Type, language, speed and quality never refuse a model: it only has to open and
+  answer without an error, and the person judges the subtitles. Files of the NeMo family (Nemotron, Parakeet, Canary) are recognized by their header and
+  run on NeMo-Speech.cpp. A file that disappears or stops opening falls back to the default. The choices are in
+  `%LOCALAPPDATA%\DFiptvPlayer\legenda.json`; the files are not copied.
+- **Speech engines** share the `Ear` interface (`helper/Speech.h`): `Speech` (NeMo-Speech.cpp, live: Nemotron, the default), `NemoPieces`
+  (`helper/NemoPieces.h`, NeMo models that only transcribe finished pieces, such as Parakeet TDT and Canary) and `ChunkSpeech`
+  (`helper/ChunkSpeech.h`, speech models for llama.cpp, in a second `llama-server.exe`). The last two share `helper/PieceEar.h`, which cuts the sound.
+- **`PieceEar`** sends the current phrase again every 0.64 s or at a short pause. `SpeechCutter.h` decides when to send and where a phrase ends (0.5 s
+  pause, or the quietest point after 11 s). In `ChunkSpeech`, the last two words are
+  held back, and all but the last six go back to the model as the start of its answer. `NemoPieces` shows only what came out the same twice in a row.
+- **Capture sound (`CaptureFilter.h`):** volume (100% to 500%) and "Remove background" (off by default) for the copy of the sound that goes to the speech model;
+  the sound of the video does not pass through it. It runs in `Listener::hear`, after the `Resampler`, only on new sound. With nothing on, the samples come out
+  identical. The background cut is plain filters, without AI: a 4th-order high-pass at 150 Hz, -6 dB low shelf at 300 Hz, +4 dB peak at 2.5 kHz and +3 dB
+  high shelf at 4 kHz. A limiter keeps the peaks at 0.95. It flattens the difference between voice and background, so `SpeechCutter` looks for the pauses in the
+  sound before the limiter. The app sends `Msg::Sound` before the first audio and at each change. The choice goes to `legenda.json` (`sound`) 0.7 s after the
+  person stops changing it. In short tests with the default model, subtitles did not get better.
+- **Companion file:** the mmproj is optional. For a llama.cpp speech model, the app looks for one in the model's folder (with sound, same width, closest
+  name) and opens the model with or without it. If the model opens but cannot hear, the state is `NeedsCompanion` and the person selects the mmproj, which is
+  not compared with the model. Its path goes to `legenda.json` (`speech.mmproj`). NeMo models do not use one.
+- **Tested by us (not a limit):** Nemotron 3.5 ASR Streaming 0.6B and Hy-MT3 1.8B, the defaults, and Qwen3-ASR 1.7B Q8 for speech. Ndizi (Gemma 4 E2B
+  with an mmproj) only opened and captioned a short English clip. Parakeet and Canary were not tested:
+  `NemoPieces` was only compiled.
+- **TinyASR (optional, GPL-3.0-or-later):** a separate program, `dfiptv-tinyasr.exe`, with its source in `tinyasr/`. It runs on the processor, with 2 threads
+  (1 with fewer than 4 logical processors), and talks to
   the helper only through anonymous pipes; the protocol is in `tinyasr/README.md`. Neither side includes the other's headers. `TinyPacks.h` has the fixed
   name, size and SHA256 of everything the app may download: the program, from this project's GitHub releases, and the packs, from Hugging Face at a fixed
   revision. Nothing is downloaded without a click. Everything is in `%LOCALAPPDATA%\DFiptvPlayer\tinyasr`: the program in `1\`, the packs in `modelos\`.
 - **Newer llama.cpp (`LlamaUpdate.h`):** only when the person clicks. Official repository, SHA256 published by GitHub, test, and only then it is used. It does not use
   `/releases/latest`, which has no Windows zip. The default speech engine always uses the
-  package's version, the only one tested with NeMo's module. Qwen3-ASR runs on the downloaded one too (`RuntimeStatus::speechToo`), so the update is then
-  also tested by listening.
+  package's version, the only one tested with NeMo's module. Speech models for llama.cpp run on the downloaded one too (`RuntimeStatus::speechToo`), so the update is then
+  also tested by listening. A model the person chose only has to open and answer in this test; the quality check applies to the default one.
 - **File names in any language:** NeMo opens the model by its ANSI name, so `res/legenda.manifest` makes ANSI mean UTF-8 in the helper.
 - **Text that does not move:** the new translation continues from what has already been shown. Translating the whole sentence at the end would change
   words already read in 19 of 33 sentences, with no clear gain.
-- **Busy graphics card:** `Stats::behind` stays on for 10 s when part of the speech was not captioned.
-- **Graphics card memory:** subtitles only start with 806 MB free beyond the size of the model files (2.8 GB with the default ones), or 1000 MB with an mmproj; otherwise, `subtitles.error.memory`, and the channels keep playing. Vulkan does not
+- **Busy graphics card:** `Stats::behind` stays on for 10 s when part of the speech was not captioned. With a model in RAM it is always off.
+- **Graphics card memory:** a model that does not fit in the card also uses the PC's RAM instead of being refused; subtitles get slower, sometimes too slow to follow the speech.
+  To fit entirely, the models need 806 MB free beyond the size of their files (2.8 GB with the default ones), or 1000 MB with an mmproj. Vulkan does not
   subtract what other programs use, so `helper/GpuMemory.h` reads the Windows counter (adds about 1.4 s to the startup).
-  If that fails, Vulkan's number is used.
+  If that fails, Vulkan's number is used. With TinyASR only the translator uses the card, and the margin is 500 MB.
+- **When it does not fit (`Place` in `helper/Server.h`):** `llama-server.exe` (translation and chosen speech models) tries three places in order: all on the card; what fits on
+  the card and the rest in RAM (`-fit on`, leaving 256 MB for the videos); only processor and RAM (`-ngl 0`). Without room, it starts from the second.
+  Nemotron stays on the card, where Vulkan may use RAM (`GGML_VK_ALLOW_SYSMEM_FALLBACK`), or, if it does not open, runs on the processor.
+  If memory runs out while in use, the service reopens the helper once with more in RAM. While opening, it tries up to the last place.
+- **Slower limits:** with a model in RAM (`Msg::Mode`), the service waits longer before giving up on the helper or on a late translation (20 s). The log says how much
+  memory was free and where each model was opened. A model is no longer refused for being slow. None of this was tested with real models (December 29, 2026).
 - **Known limit, PC memory:** the two processes use about 1 GB of RAM, but in 1.6.0, with only the helper, about 7.7 GB were committed, which count towards the
   Windows limit (RAM plus page file). On an 8 GB PC with a small or disabled page file, subtitles may not start. Not tested.
 
@@ -340,6 +364,7 @@ libVLC takes several seconds to start.
 | `SubtitleView` | ready | Draws the subtitles: fixed strip below the videos in the Grid, box over the video in Tabs and full screen. The text comes ready from `SubtitleService`. |
 | `CaptionCanvas` | ready | Paints the background and the letters of the subtitle in a bitmap with transparency. In the Grid strip and in the sample it becomes a texture; over the video, a layered window. |
 | `SubtitleLook`, `SubtitleStyle` | ready | "Appearance" in Settings: font, bold, size, color and background, with a live sample. |
+| `SubtitleCapture` | ready | "Capture sound" in Settings: volume and background cut of the sound the speech model hears. It only draws; `SubtitleService` stores and applies. |
 | `SubtitleModels` | ready | "Models" in Settings: choose a translation or speech model and update llama.cpp. It only draws and passes the clicks on; `SubtitleService` checks, tests and stores. |
 | `SubtitleFlow` | ready | Logic of the running text in the Grid, Tabs and full screen: two lines that fill up to the end, without moving words already shown. No ImGui. |
 | `Theme`, `Fonts`, `TextureCache` | inherited | Colors, fonts, logo thumbnails (texture cache). |
