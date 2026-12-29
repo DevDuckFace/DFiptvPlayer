@@ -201,6 +201,23 @@ def servidor_da_traducao(t):   # o llama-server das duas pastas do app fecha; o 
         assert not lugares[0].exists(), "a versão antiga ficou"; assert lugares[1].exists(), "atualizar apagou a versão baixada"; b = abre(lugares[1])
         assert t.uninstall() == 0; assert b.poll() is not None, "desinstalar não fechou"; assert not t.app.exists(); assert not (t.data / "llama").exists(); assert t.snap() == antes, t.snap(); assert outro.poll() is None, "fechou o de outra pasta"
     finally: [(p.kill(), p.wait()) for p in ps]
+def tinyasr_ao_lado(t):   # o .zip opcional ao lado do instalador só entra se for o esperado; sem ele, ou errado, nada muda e nada é dito
+    t.vlc(); d = t.base / "baixados"; d.mkdir(); s = d / "setup.exe"; shutil.copy2(SETUP, s); z = d / "dfiptv-tinyasr-1.zip"; c = t.app / "tinyasr/dfiptv-tinyasr-1.zip"
+    bom = os.urandom(200_000); espera = lambda b: t.env.__setitem__("DFIPTV_TEST_TINY", f"{sha(b)}|{len(b)}"); espera(bom)
+    def instala(): r = subprocess.run([str(s), "/S", "/D=" + str(t.app)], env=t.env, timeout=60).returncode; assert r == 0 and not t.error(), (r, t.error()); assert not list(t.app.rglob("*.part")); return c.read_bytes() if c.exists() else None
+    assert instala() is None and not c.parent.exists(), "sem o arquivo"
+    for ruim in (bom[:-1] + bytes([bom[-1] ^ 1]), bom[:-1], bom + b"x", b""): z.write_bytes(ruim); assert instala() is None and not c.parent.exists(), len(ruim)
+    z.write_bytes(bom); assert instala() == bom, "o certo não entrou"; z.write_bytes(b"outro"); assert instala() == bom, "perdeu o que já tinha"; z.unlink(); assert instala() == bom
+    novo = os.urandom(99_999); espera(novo); assert instala() is None, "ficou o de outra versão"; z.write_bytes(novo); assert instala() == novo
+    assert t.uninstall() == 0; assert not t.app.exists(); assert z.read_bytes() == novo, "mexeu no arquivo da pessoa"
+def tinyasr_baixado(t):   # o que foi baixado no app: atualizar mantém, desinstalar apaga; o programa fecha só na pasta do app
+    t.vlc(); assert t.silent() == 0; ping = Path(os.environ["SystemRoot"]) / "System32/ping.exe"; antes = t.userdata(); (t.data / "legenda.json").write_text("{}"); antes["legenda.json"] = b"{}"
+    casa = t.data / "tinyasr"; (casa / "modelos").mkdir(parents=True); (casa / "modelos/en-es-it-pt.tzf").write_bytes(b"m" * 9999); ps = []
+    def abre(d): d.mkdir(parents=True, exist_ok=True); shutil.copy2(ping, d / "dfiptv-tinyasr.exe"); ps.append(subprocess.Popen([str(d / "dfiptv-tinyasr.exe"), "127.0.0.1", "-n", "90"], stdout=subprocess.DEVNULL)); return ps[-1]
+    try:
+        a, outro = abre(casa / "1"), abre(t.base / "outro/tinyasr/1"); assert t.silent() == 0; assert a.poll() is not None, "atualizar não fechou"; assert (casa / "1/dfiptv-tinyasr.exe").exists() and (casa / "modelos/en-es-it-pt.tzf").stat().st_size == 9999, "atualizar apagou"
+        a = abre(casa / "1"); assert t.uninstall() == 0; assert a.poll() is not None, "desinstalar não fechou"; assert not t.app.exists() and not casa.exists(); assert t.snap() == antes, t.snap(); assert outro.poll() is None, "fechou o de outra pasta"
+    finally: [(p.kill(), p.wait()) for p in ps]
 def assistir(t, stop, sec=60):   # abre em inglês, instala e devolve cada texto mostrado, com a hora
     t.open("/LANG=en"); h = t.wait("DFTSSetup", 30); u.SendMessageW(u.GetDlgItem(h, 101), 12, 0, ctypes.create_unicode_buffer(str(t.app))); u.SendMessageW(u.GetDlgItem(h, 105), 0xF1, 0, 0); t.click(h, 106); seen = []; end = time.time() + sec
     while time.time() < end:

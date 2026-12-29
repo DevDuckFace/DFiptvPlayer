@@ -1,0 +1,7 @@
+dfiptv-tinyasr - speech recognition and spoken-language detection for DFiptvPlayer.
+Free software under the GNU General Public License, version 3 or later (see LICENSE). There is no warranty.
+
+Source code of this program, with TinyASR and the build script:
+  https://github.com/DevDuckFace/DFiptvPlayer/tree/main/tinyasr
+TinyASR, by its authors, at commit 8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0:
+  https://github.com/dkaraush/tinyasr

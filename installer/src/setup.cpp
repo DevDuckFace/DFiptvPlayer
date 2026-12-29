@@ -13,6 +13,8 @@
 #include "SubtitlePack.h"
 #include "Texts.h"
 #include "VlcRuntime.h"
+#include "core/Sha256.h"
+#include "subtitles/TinyPacks.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -65,6 +67,8 @@ constexpr const wchar_t* kManifest    = L"uninstall.dat";
 constexpr const wchar_t* kUninstaller = L"uninstall.exe";
 constexpr const wchar_t* kHelperExe   = L"dfiptv-legenda.exe";   // automatic subtitles, started by the app
 constexpr const wchar_t* kServerExe   = L"llama-server.exe";    // translation, started by the helper
+constexpr const wchar_t* kTinyExe     = L"dfiptv-tinyasr.exe";  // optional speech program, downloaded in the app
+constexpr const wchar_t* kTinyFolder  = L"tinyasr";
 constexpr const wchar_t* kLangValue   = L"SetupLanguage";   // in the uninstall key, for the uninstaller
 constexpr int kExitNoSubtitles = 3;
 
@@ -131,12 +135,15 @@ bool appRunning(const std::wstring& dir) {
 
 fs::path appDataFolder() { return fs::path(knownFolder(FOLDERID_LocalAppData)) / kAppFolder; }
 
-// llama.cpp versions the person chose to download in the app: one folder each. They can
-// always be downloaded again. Empty if Windows does not tell where the folder is.
-fs::path llamaFolder() {
+// What the person chose to download in the app: llama.cpp versions ("llama") and TinyASR with
+// its languages ("tinyasr"). It can always be downloaded again. Empty if Windows does not
+// tell where the folder is.
+fs::path downloadsFolder(const wchar_t* name) {
     const fs::path data = appDataFolder();
-    return data.filename() == kAppFolder && data.has_parent_path() ? data / L"llama" : fs::path();
+    return data.filename() == kAppFolder && data.has_parent_path() ? data / name : fs::path();
 }
+fs::path llamaFolder() { return downloadsFolder(L"llama"); }
+fs::path tinyFolder() { return downloadsFolder(kTinyFolder); }
 
 // While a program ends, Windows no longer tells its path, but its files are still held.
 bool inUse(const fs::path& exe) {
@@ -145,19 +152,20 @@ bool inUse(const fs::path& exe) {
     return h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION;
 }
 
-// The subtitles helper ends with the app that started it, and the translation server with
-// the helper. If one is still around, it holds the files setup is about to replace or remove.
+// The subtitles helper ends with the app that started it, and the translation server and
+// TinyASR with the helper. If one is still around, it holds the files setup is about to replace or remove.
 // Chosen by full path, never by name alone: the person may have a llama.cpp of their own.
 void closeHelper(const std::wstring& dir) {
-    const std::vector<fs::path> roots{subtitles::packDir(dir), llamaFolder()};
+    struct Place { const wchar_t* exe; fs::path root; };   // <root>\<version>\<exe>
+    const std::vector<Place> places{{kServerExe, subtitles::packDir(dir)}, {kServerExe, llamaFolder()}, {kTinyExe, tinyFolder()}};
     auto ours = [&](const fs::path& exe) {
         std::error_code ec;
         if (_wcsicmp(exe.filename().c_str(), kHelperExe) == 0) return fs::equivalent(exe, fs::path(dir) / kHelperExe, ec);
-        for (const auto& root : roots)   // <root>\<version>\llama-server.exe
-            if (!root.empty() && fs::equivalent(exe.parent_path().parent_path(), root, ec)) return true;
+        for (const auto& p : places)
+            if (!p.root.empty() && _wcsicmp(exe.filename().c_str(), p.exe) == 0 && fs::equivalent(exe.parent_path().parent_path(), p.root, ec)) return true;
         return false;
     };
-    for (const wchar_t* name : {kHelperExe, kServerExe}) {   // the helper first: the server goes with it
+    for (const wchar_t* name : {kHelperExe, kServerExe, kTinyExe}) {   // the helper first: the others go with it
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap == INVALID_HANDLE_VALUE) break;
         PROCESSENTRY32W e{sizeof(e)};
@@ -179,9 +187,9 @@ void closeHelper(const std::wstring& dir) {
 
     // Ending takes a moment (the graphics memory is given back first): wait for the files.
     std::vector<fs::path> files{fs::path(dir) / kHelperExe};
-    for (const auto& root : roots) {
+    for (const auto& p : places) {
         std::error_code ec;
-        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) files.push_back(it->path() / kServerExe);
+        for (fs::directory_iterator it(p.root, ec), end; !ec && it != end; it.increment(ec)) files.push_back(it->path() / p.exe);
     }
     for (int i = 0; i < 100 && std::any_of(files.begin(), files.end(), inUse); ++i) Sleep(100);
 }
@@ -354,6 +362,54 @@ struct Options {
     bool subtitles = true;
     bool langChosen = false;   // picked by hand (or /LANG): a new install passes it to the app
 };
+
+// Copies `from` to `to`, or only reads it when `to` is empty. True if the content is the expected one.
+bool copyVerified(const fs::path& from, const fs::path& to, uint64_t bytes, const std::string& sha256) {
+    std::error_code ec;
+    if (fs::file_size(from, ec) != bytes || ec) return false;
+    std::ifstream in(from, std::ios::binary);
+    std::ofstream out;
+    if (!to.empty()) out.open(to, std::ios::binary | std::ios::trunc);
+    dfiptv::Sha256 sha;
+    if (!sha.open()) return false;
+    std::vector<char> buf(1 << 16);
+    uint64_t done = 0;
+    while (in.read(buf.data(), (std::streamsize)buf.size()), in.gcount() > 0) {
+        if (!sha.update(buf.data(), (size_t)in.gcount())) return false;
+        if (!to.empty() && !out.write(buf.data(), in.gcount())) return false;
+        done += (uint64_t)in.gcount();
+    }
+    if (!to.empty()) { out.close(); if (!out) return false; }
+    return done == bytes && sha.finish() == sha256;
+}
+
+// TinyASR is a separate, optional program (GPL) that the app downloads only when asked. If its
+// file is next to setup and is the one this version expects, a copy goes to <app>\tinyasr, so the
+// app does not need to download it. Missing or different: nothing happens, and nothing is said.
+void takeTinyProgram(const std::wstring& dir) {
+    std::string sha256 = subtitles::kTinyZipSha256;
+    uint64_t    bytes  = subtitles::kTinyZipBytes;
+#ifdef DFIPTV_SETUP_TEST
+    if (const wchar_t* v = _wgetenv(L"DFIPTV_TEST_TINY")) {   // "sha256|bytes"
+        const std::string t = toUtf8(v);
+        sha256 = t.substr(0, 64);
+        bytes  = std::strtoull(t.c_str() + 65, nullptr, 10);
+    }
+#endif
+    std::error_code ec;
+    const fs::path folder = fs::path(dir) / kTinyFolder, to = folder / subtitles::kTinyZip;
+    if (fs::exists(to, ec)) {
+        if (copyVerified(to, {}, bytes, sha256)) return;
+        fs::remove(to, ec);   // from another version: the app would refuse it
+    }
+    const fs::path from = fs::path(selfPath()).parent_path() / subtitles::kTinyZip;
+    if (sha256.size() == 64 && fs::exists(from, ec)) {
+        fs::create_directories(folder, ec);
+        const fs::path part = to.wstring() + L".part";
+        if (!copyVerified(from, part, bytes, sha256) || !MoveFileExW(part.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) fs::remove(part, ec);
+    }
+    fs::remove(folder, ec);   // only succeeds when empty
+}
 
 struct Progress {
     std::function<void(double, const std::wstring&)> report;   // fraction 0..1, status line
@@ -539,6 +595,8 @@ bool install(const Package& pkg, const Options& opt, const Progress& prog, std::
     // Versions fetched by the in-app libVLC updater of 1.4.0, which is gone.
     fs::remove_all(fs::path(dir) / L"vlc-update", ec);
 
+    takeTinyProgram(dir);
+
     if (prog.report) prog.report(1.0, tr(Txt::shortcuts));
     const std::wstring exe = dir + L"\\" + kAppExe;
     if (opt.startMenu) createShortcut(startMenuLink(), exe, dir);
@@ -692,8 +750,8 @@ int uninstall(bool silent) {
     fs::remove(fs::path(dir) / kManifest, ec);
     fs::remove(fs::path(dir) / L"plugins" / L"plugins.dat", ec);   // written by vlc-cache-gen, not in the manifest
     fs::remove_all(fs::path(dir) / L"vlc-update", ec);   // from the libVLC updater of 1.4.0
-    // Automatic subtitles, 2 GB, and the llama.cpp versions downloaded in the app.
-    for (const auto& folder : {subtitles::packDir(dir), llamaFolder()}) {
+    // Automatic subtitles, 2 GB, and what was downloaded in the app: llama.cpp versions, TinyASR and its languages.
+    for (const auto& folder : {subtitles::packDir(dir), llamaFolder(), tinyFolder(), fs::path(dir) / kTinyFolder}) {
         for (int i = 0; i < 40 && !folder.empty(); ++i) {   // an antivirus may hold a file
             fs::remove_all(folder, ec);
             if (!fs::exists(folder, ec)) break;

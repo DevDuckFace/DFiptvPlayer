@@ -4,12 +4,14 @@
 // O texto depende só do relógio, que o teste pode trocar.
 
 #include "subtitles/SubtitleService.h"
+#include "subtitles/TinyText.h"
 
 #include <algorithm>
 #include <chrono>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <vector>
 
 namespace dfiptv::subtitles {
@@ -28,14 +30,22 @@ public:
         std::function<int64_t()> nowMs;  // vazio = relógio do sistema
         // Modelos: o nome do arquivo decide. "not_gguf.gguf" é recusado com subtitles.model.not_gguf,
         // "warn_slow.gguf" passa com o aviso, "gone.gguf" passa e some; qualquer outro passa.
+        // "needs_companion.gguf" pede o mmproj: "companion_wrong.gguf" não combina, qualquer outro sim.
+        // "with_companion.gguf" acha o mmproj sozinho.
         int         testMs = 2500;
         std::string updateFound = "b13729";   // "" = já está na mais nova
         std::string updateFailWith;           // chave subtitles.update.*: falha na etapa em que ela acontece
         int         checkMs = 800, downloadMs = 4000;
+        // TinyASR: pacotes já baixados (com um deles, a base também está), e o que dá errado.
+        std::vector<std::string> tinyInstalled;
+        std::string tinyFailWith;             // chave subtitles.tiny.*
+        int         tinyPackMs = 1500;        // cada pacote
+        std::string tinyDetects = "en";       // "auto": o que o canal fala, tinyDetectMs depois de ligar ou trocar de canal
+        int         tinyDetectMs = 3000;
     };
 
     FakeSubtitleService() : FakeSubtitleService(Options{}) {}
-    explicit FakeSubtitleService(Options o) : m_o(std::move(o)) {}
+    explicit FakeSubtitleService(Options o) : m_o(std::move(o)), m_have(m_o.tinyInstalled.begin(), m_o.tinyInstalled.end()), m_tinyBase(!m_o.tinyInstalled.empty()) {}
 
     void setEnabled(bool on) override {
         std::lock_guard lock(m_mutex);
@@ -72,7 +82,7 @@ public:
         Caption c;
         c.source = source;
         c.revision = m_base;
-        if (!source || stateNow() != State::Listening) return c;
+        if (!source || stateNow() != State::Listening || tinyMissing()) return c;
 
         int64_t t = now() - std::max(m_startedAt, m_enabledAt + m_o.prepareMs);
         const auto& list = samples().at(m_target);
@@ -118,10 +128,33 @@ public:
         advance();
         if (m_task != Task::None) return;
         ModelStatus& m = m_models[int(kind)];
-        if (path.empty()) { m = defaultModel(kind); return; }
+        m.companionHint.clear();
+        m_companion.clear();
+        if (path.empty()) { m = defaultModel(kind); if (kind == ModelKind::Speech) m_tiny.inUse = false; return; }
+        if (stemOf(path) == "with_companion") m_companion = path.substr(0, path.size() - stemOf(path).size() - 5) + "mmproj-with_companion.gguf";
+        if (stemOf(path) == "needs_companion") {
+            m.test = ModelStatus::Test::NeedsCompanion;
+            m.testing = path;
+            m.reasonKey.clear();
+            m.companionHint = "mmproj-needs_companion.gguf";
+            return;
+        }
         m.test = ModelStatus::Test::Testing;
         m.testing = path;
         m.reasonKey.clear();
+        start(kind == ModelKind::Speech ? Task::Speech : Task::Translate);
+    }
+    void chooseCompanion(ModelKind kind, const std::string& path) override {
+        std::lock_guard lock(m_mutex);
+        advance();
+        ModelStatus& m = m_models[int(kind)];
+        if (m_task != Task::None || path.empty() || (m.test != ModelStatus::Test::NeedsCompanion && m.companion.empty())) return;
+        if (m.test != ModelStatus::Test::NeedsCompanion) m.testing = m.chosen;
+        if (stemOf(path) == "companion_wrong") { m.test = ModelStatus::Test::NeedsCompanion; m.reasonKey = "subtitles.model.companion_wrong"; return; }
+        m_companion = path;
+        m.test = ModelStatus::Test::Testing;
+        m.reasonKey.clear();
+        m.companionHint.clear();
         start(kind == ModelKind::Speech ? Task::Speech : Task::Translate);
     }
     ModelStatus model(ModelKind kind) const override { std::lock_guard lock(m_mutex); advance(); return m_models[int(kind)]; }
@@ -145,13 +178,67 @@ public:
         advance();
         if (m_task == Task::None) m_runtime = {RuntimeStatus::Step::Idle, m_runtime.original, m_runtime.original};
     }
-    RuntimeStatus runtime() const override { std::lock_guard lock(m_mutex); advance(); return m_runtime; }
+    RuntimeStatus runtime() const override {
+        std::lock_guard lock(m_mutex);
+        advance();
+        RuntimeStatus r = m_runtime;
+        r.speechToo = !m_models[1].companion.empty() && m_models[1].fallbackKey.empty();
+        return r;
+    }
+
+    TinyStatus tiny() const override {
+        std::lock_guard lock(m_mutex);
+        advance();
+        TinyStatus s = m_tiny;
+        if (!m_tinyBase) s.baseBytes = kBase;
+        s.allBytes = kBase;
+        s.missingBytes = s.baseBytes;
+        if (m_tinyBase) s.installedBytes = kBase * 2;
+        for (const auto& f : tinyPacks()) {
+            const bool here = m_have.count(f.id) > 0;
+            s.packs.push_back({f.id, f.languages, f.bytes, here});
+            s.allBytes += f.bytes;
+            (here ? s.installedBytes : s.missingBytes) += here ? f.bytes * 6 / 5 : f.bytes;
+        }
+        if (tinyHeard()) { s.detected = m_o.tinyDetects; if (tinyMissing()) s.missing = s.detected; }
+        return s;
+    }
+    void useTiny(const std::string& wanted) override {
+        const std::string language = wanted == "auto" ? wanted : tinyCode(wanted);
+        std::lock_guard lock(m_mutex);
+        advance();
+        if (m_task != Task::None || !m_tinyBase || (language != "auto" && !m_have.count(packOf(language)))) return;
+        m_tiny.inUse = true;
+        m_tiny.language = language;
+        m_tiny.step = TinyStatus::Step::Idle;
+        m_enabledAt = now();
+        restart();
+    }
+    void downloadTiny(const std::string& language) override {
+        std::lock_guard lock(m_mutex);
+        const std::string id = packOf(tinyCode(language));
+        if (language == "auto" || !id.empty()) fetch(id.empty() || m_have.count(id) ? std::vector<std::string>{} : std::vector<std::string>{id});
+    }
+    void downloadAllTiny() override {
+        std::lock_guard lock(m_mutex);
+        std::vector<std::string> ids;
+        for (const auto& f : tinyPacks()) if (!m_have.count(f.id)) ids.push_back(f.id);
+        fetch(ids);
+    }
+    void removeTiny(const std::string& packId) override {
+        std::lock_guard lock(m_mutex);
+        advance();
+        if (m_task != Task::None) return;
+        if (packId.empty()) { m_have.clear(); m_tinyBase = false; m_tiny = {}; restart(); }
+        else if (!m_tiny.inUse || packId != packOf(m_tiny.language)) m_have.erase(packId);
+    }
 
     bool busy() const override { std::lock_guard lock(m_mutex); advance(); return m_task != Task::None; }
     void cancelTask() override {
         std::lock_guard lock(m_mutex);
         advance();
-        if (m_task == Task::Update) {
+        if (m_task == Task::Tiny) m_tiny.step = TinyStatus::Step::Idle;
+        else if (m_task == Task::Update) {
             const bool found = m_runtime.step != RuntimeStatus::Step::Checking;
             m_runtime.step = found ? RuntimeStatus::Step::Available : RuntimeStatus::Step::Idle;
             m_runtime.doneBytes = 0;
@@ -161,10 +248,60 @@ public:
             m.testing.clear();
         }
         m_task = Task::None;
+        for (ModelStatus& m : m_models)
+            if (m.test == ModelStatus::Test::NeedsCompanion) { m.test = ModelStatus::Test::None; m.testing.clear(); m.reasonKey.clear(); m.companionHint.clear(); }
     }
 
 private:
-    enum class Task { None, Translate, Speech, Update };
+    static std::string stemOf(const std::string& path) {
+        const size_t slash = path.find_last_of("/\\");
+        const std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+        return name.substr(0, name.rfind('.'));
+    }
+
+    enum class Task { None, Translate, Speech, Update, Tiny };
+
+    static constexpr uint64_t kBase = 6'500'000;
+    static std::string packOf(const std::string& language) {
+        for (const auto& f : tinyPacks()) for (const auto& l : f.languages) if (l == language) return f.id;
+        return {};
+    }
+    // Com m_mutex. Em "auto", o canal já foi reconhecido?
+    bool tinyHeard() const { return m_enabled && m_tiny.inUse && m_tiny.language == "auto" && now() - std::max(m_startedAt, m_enabledAt + m_o.prepareMs) >= m_o.tinyDetectMs; }
+    bool tinyMissing() const { return tinyHeard() && !m_have.count(packOf(m_o.tinyDetects)); }
+    void fetch(std::vector<std::string> ids) {
+        advance();
+        if (m_task != Task::None || (ids.empty() && m_tinyBase)) return;
+        m_queue = std::move(ids);
+        m_tiny.step = TinyStatus::Step::Downloading;
+        m_tiny.reasonKey.clear();
+        m_tiny.doneBytes = 0;
+        m_tiny.donePacks = 0;
+        m_tiny.totalPacks = int(m_queue.size());
+        m_tiny.totalBytes = m_tinyBase ? 0 : kBase;
+        for (const auto& f : tinyPacks()) if (std::count(m_queue.begin(), m_queue.end(), f.id)) m_tiny.totalBytes += f.bytes;
+        start(Task::Tiny);
+    }
+    void advanceTiny(int64_t t) const {
+        using Step = TinyStatus::Step;
+        const auto fail = [&] { m_tiny.step = Step::Failed; m_tiny.reasonKey = m_o.tinyFailWith; m_task = Task::None; };
+        if (m_tiny.step == Step::Downloading) {
+            const int64_t whole = std::max<int64_t>(1, int64_t(std::max<size_t>(1, m_queue.size())) * m_o.tinyPackMs);
+            m_tiny.doneBytes = uint64_t(double(m_tiny.totalBytes) * double(std::min(t, whole)) / double(whole));
+            const int done = int(std::min<int64_t>(t / std::max(1, m_o.tinyPackMs), int64_t(m_queue.size())));
+            if (t > 0 && m_o.tinyFailWith == "subtitles.tiny.not_published" && !m_tinyBase) return fail();
+            if (t * 2 > whole && !m_o.tinyFailWith.empty() && m_o.tinyFailWith != "subtitles.tiny.failed") return fail();
+            for (; m_tiny.donePacks < done; ++m_tiny.donePacks) { m_tinyBase = true; m_have.insert(m_queue[size_t(m_tiny.donePacks)]); }
+            if (t < whole) return;
+            m_tinyBase = true;
+            m_tiny.step = Step::Testing;
+            start(Task::Tiny);
+        } else if (t >= m_o.testMs) {
+            if (!m_o.tinyFailWith.empty()) return fail();
+            m_tiny.step = Step::Idle;
+            m_task = Task::None;
+        }
+    }
 
     static ModelStatus defaultModel(ModelKind kind) {
         ModelStatus m;
@@ -180,6 +317,7 @@ private:
         using Test = ModelStatus::Test;
         if (m_task == Task::None) return;
         const int64_t t = now() - m_taskAt;
+        if (m_task == Task::Tiny) return advanceTiny(t);
         if (m_task == Task::Update) {
             RuntimeStatus& r = m_runtime;
             const auto fail = [&] { r.step = Step::Failed; r.reasonKey = m_o.updateFailWith; m_task = Task::None; };
@@ -207,14 +345,14 @@ private:
         const ModelKind kind = m_task == Task::Speech ? ModelKind::Speech : ModelKind::Translate;
         ModelStatus& m = m_models[int(kind)];
         m_task = Task::None;
-        const size_t slash = m.testing.find_last_of("/\\");
-        std::string stem = m.testing.substr(slash == std::string::npos ? 0 : slash + 1);
-        stem = stem.substr(0, stem.rfind('.'));
+        const std::string stem = stemOf(m.testing);
         const std::string key = "subtitles.model." + stem;
         const auto among = [&](const auto& keys) { return std::find(std::begin(keys), std::end(keys), key) != std::end(keys); };
         if (among(kModelReasons)) { m.test = Test::Rejected; m.reasonKey = key; return; }
         m.test = Test::Accepted;
+        if (kind == ModelKind::Speech) m_tiny.inUse = false;
         m.chosen = m.testing;
+        m.companion = m_companion;
         m.name = stem;
         m.bytes = 573126848;
         m.warningKeys.clear();
@@ -277,7 +415,7 @@ private:
         if (!m_o.packageInstalled) return State::MissingPackage;
         if (!canHear()) return State::Unavailable;
         advance();
-        if (m_task != Task::None && (m_task != Task::Update || m_runtime.step == RuntimeStatus::Step::Testing)) {
+        if (m_task != Task::None && m_task != Task::Tiny && (m_task != Task::Update || m_runtime.step == RuntimeStatus::Step::Testing)) {
             m_enabledAt = now();   // o teste usa a placa: depois dele, prepara de novo
             return State::Preparing;
         }
@@ -300,6 +438,11 @@ private:
     mutable ModelStatus   m_models[2] = {defaultModel(ModelKind::Translate), defaultModel(ModelKind::Speech)};
     mutable RuntimeStatus m_runtime{RuntimeStatus::Step::Idle, "b13723", "b13723"};
     mutable Task          m_task = Task::None;
+    std::string           m_companion;   // do modelo em teste
+    mutable std::set<std::string>    m_have;      // pacotes do TinyASR
+    mutable bool                     m_tinyBase = false;
+    mutable TinyStatus               m_tiny;
+    std::vector<std::string>         m_queue;
     mutable int64_t       m_taskAt = 0;
     mutable int64_t    m_startedAt = 0;
     mutable uint64_t   m_base = 0;

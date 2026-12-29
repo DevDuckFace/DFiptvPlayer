@@ -1,10 +1,12 @@
 // Contrato da SubtitleService, conferido na versão de mentira.
 #include "FakeSubtitleService.h"
 #include "subtitles/ModelFile.h"
+#include "subtitles/SpeechCutter.h"
 #include "subtitles/Language.h"
 #include "subtitles/Pages.h"
 #include "subtitles/PackItems.h"   // os dois cabeçalhos precisam conviver
 #include "subtitles/Protocol.h"
+#include "subtitles/TinyText.h"
 
 #include <cstdio>
 #include <set>
@@ -19,6 +21,115 @@ static int columns(const std::string& s) {   // ideogramas (3 bytes, a partir de
     int n = 0;
     for (unsigned char c : s) if ((c & 0xC0) != 0x80) n += c >= 0xE3 ? 2 : 1;
     return n;
+}
+
+// O texto do TinyASR, que volta atrás nas últimas palavras: o que apareceu só cresce.
+static void testTinyText() {
+    const auto words = [](std::initializer_list<std::pair<const char*, int>> list) {
+        std::vector<Unit> v;
+        for (const auto& [t, at] : list) v.push_back({t, true, at, at + 200});
+        return v;
+    };
+    TinyText t;
+    CHECK(!t.add({{{}, words({{"On", 2000}, {"Monday", 2200}})}}) && t.units().empty());   // as duas últimas esperam
+    CHECK(t.add({{{}, words({{"on", 2000}, {"Monday", 2200}, {"Netanyahu", 2600}, {"accused", 3400}, {"Eisencuts.", 3800}})}}));
+    CHECK(textOf(t.units()) == "on Monday Netanyahu" && !t.final());
+    // Só o fim da frase, com horas um pouco diferentes: continua de onde parou.
+    CHECK(t.add({{{}, words({{"Netanyahu", 2650}, {"accused", 3420}, {"Eisencott's", 3750}, {"cabinet", 4400}, {"of", 4900}})}}));
+    CHECK(textOf(t.units()) == "on Monday Netanyahu accused Eisencott's");
+    CHECK(t.add({{words({{"On", 2010}, {"Monday", 2200}, {"Netanyahu", 2640}, {"accuses", 3400}, {"Eisencott's", 3760}, {"cabinet.", 4400}}), {}}}));
+    CHECK(textOf(t.units()) == "on Monday Netanyahu accused Eisencott's cabinet." && t.final());
+    CHECK(!t.add({{{}, {}}}) && t.units().empty() && !t.final());
+    CHECK(t.add({{{}, words({{"Recent", 20600}, {"it", 20800}, {"x", 20900}})}}) && textOf(t.units()) == "Recent");
+    // Confirmou menos do que já apareceu: a frase ainda não fecha.
+    CHECK(t.add({{{}, words({{"Recent", 20600}, {"attacks", 21000}, {"on", 21400}, {"oil", 21600}, {"tankers", 22000}})}}));
+    CHECK(!t.add({{words({{"Recent", 20600}, {"attacks", 21000}}), {}}}) && textOf(t.units()) == "Recent attacks on" && !t.final());
+
+    // Com a hora de cada palavra, o cortador não a estima nem perde nada.
+    PhraseSplitter s(84);
+    const auto p = s.update(words({{"Good", 100}, {"evening.", 400}, {"The", 900}}), false);
+    CHECK(p.size() == 2 && p[0].final && textOf(p[0].units) == "Good evening." && p[1].units[0].start == 900);
+    const auto q = s.update(words({{"Good", 100}, {"evening.", 400}, {"The", 900}, {"news", 1200}}), true);
+    CHECK(q.size() == 1 && q[0].final && textOf(q[0].units) == "The news");
+}
+
+static void testTinyLanguage() {
+    using G = std::vector<TinyLanguage::Guess>;
+    TinyLanguage l;
+    CHECK(!l.add(5200, G{{"fr", .9f}}) && l.doubting() && l.language().empty());   // uma só não basta
+    CHECK(l.add(6000, G{{"fr", .9f}}) && l.language() == "fr");
+    CHECK(!l.add(9000, G{{"pt", .95f}}) && !l.add(9000, G{{"fr", .7f}}) && !l.add(9000, G{{"pt", .95f}}) && l.language() == "fr");
+    CHECK(!l.add(1500, G{{"es", .5f}}) && l.doubting());   // pouca fala não desmente
+    CHECK(l.add(9000, G{{"pt", .85f}}) && l.language() == "pt");
+    CHECK(!l.add(9000, G{{"es", .7f}}) && !l.add(9000, G{{"es", .7f}}) && !l.vote(5000, G{{"es", 1.f}}) && l.language() == "pt");
+    l.reset();
+    CHECK(!l.add(1000, G{{"ky", .8f}}) && !l.add(1900, G{{"ky", .8f}}) && !l.add(0, {}) && l.language().empty());
+    for (int i = 0; i < 9; ++i) CHECK(!l.add(9000, G{{"other", .7f}, {"en", .1f}}));
+    CHECK(!l.vote(4900, G{{"other", .46f}, {"nl", .08f}, {"en", .07f}}) && !l.vote(5000, G{{"en", .42f}, {"other", .27f}, {"sv", .1f}}));
+    CHECK(!l.vote(1000, G{{"ru", 1.f}}) && l.vote(4700, G{{"en", .43f}, {"other", .43f}}) && l.language() == "en");
+
+    // Todo código que o detector dá tem um pacote, ou nenhum; e cada idioma está num só.
+    CHECK(tinyCode("zh") == "zh-Hans" && tinyCode("nn") == "no-Nynorsk" && tinyCode("no") == "no" && tinyCode("ku-Sorani") == "ku-Sorani");
+    CHECK(tinyCode("uz") == "uz-Latn" && tinyCode("sr") == "sr" && tinyCode("ar") == "ar" && tinyCode("ca").empty());
+    CHECK(tinyPackOf("pt") == "en-es-it-pt" && tinyPackOf("en") == "en-ru-uk" && tinyPackOf("bn") == "bn" && tinyPackOf("xx").empty());
+    std::set<std::string> ids, languages;
+    for (const auto& f : tinyPacks()) {
+        CHECK(ids.insert(f.id).second && !f.languages.empty() && f.bytes > 25'000'000 && f.bytes < 45'000'000 && f.sha256.size() == 64);
+        for (const auto& x : f.languages) CHECK(languages.insert(x).second);
+    }
+    CHECK(ids.size() == 37 && tinyBase().size() == 2);
+    for (const char* x : {"pt", "en", "es", "fr", "de", "it", "tr", "ru", "zh-Hans"}) CHECK(languages.count(x));
+    CHECK(std::set<std::string>(std::begin(kTinyReasons), std::end(kTinyReasons)).size() == 5);
+}
+
+// O TinyASR na versão de mentira: nada sem pedido, pacote pronto fica, e o que falta aparece.
+static void testTinyFake() {
+    int64_t t = 0;
+    FakeSubtitleService::Options o;
+    o.nowMs = [&] { return t; };
+    o.prepareMs = 1000; o.testMs = 500; o.tinyPackMs = 100; o.tinyDetectMs = 1000; o.tinyDetects = "fr";
+    FakeSubtitleService s(o);
+    s.setSource(1);
+    s.useTiny("auto");
+    CHECK(!s.tiny().inUse && s.tiny().packs.size() == 37 && s.tiny().missingBytes == s.tiny().allBytes);
+    s.downloadAllTiny();
+    t += 350;
+    CHECK(s.busy() && s.tiny().step == TinyStatus::Step::Downloading && s.tiny().donePacks == 3 && s.tiny().totalPacks == 37);
+    s.cancelTask();
+    CHECK(!s.busy() && s.tiny().step == TinyStatus::Step::Idle && s.tiny().baseBytes == 0);
+    int here = 0;
+    for (const auto& p : s.tiny().packs) here += p.installed;
+    CHECK(here == 3);
+    s.removeTiny("fr-de");
+    s.useTiny("fr");
+    CHECK(!s.tiny().inUse);
+    s.downloadTiny("zh");   // código curto, como o do detector
+    t += 100;
+    CHECK(s.busy());
+    t += 500;
+    s.useTiny("zh");
+    CHECK(s.tiny().inUse && s.tiny().language == "zh-Hans");
+    o.tinyInstalled.clear();
+    FakeSubtitleService b(o);   // só a base: "auto" já vale
+    b.downloadTiny("auto");
+    t += 100;
+    CHECK(b.busy());
+    t += 500;
+    b.useTiny("auto");
+    CHECK(b.tiny().inUse && b.tiny().language == "auto" && b.tiny().baseBytes == 0);
+    s.useTiny("auto");
+    s.setEnabled(true);
+    t += 1500;
+    CHECK(s.tiny().inUse && s.tiny().detected.empty());
+    t += 1000;
+    CHECK(s.tiny().detected == "fr" && s.tiny().missing == "fr" && s.caption().text.empty());
+    s.downloadTiny("fr");
+    t += 100;
+    CHECK(s.tiny().step == TinyStatus::Step::Testing);
+    t += 500;
+    CHECK(s.tiny().step == TinyStatus::Step::Idle && s.tiny().missing.empty() && !s.busy());
+    s.chooseModel(ModelKind::Speech, "");
+    CHECK(!s.tiny().inUse);
 }
 
 static void testPhrases() {
@@ -131,6 +242,18 @@ static void testPages() {
         joined += (i ? " " : "") + u[i].text;
     }
     CHECK(joined == all);
+
+    // A página pronta não volta enquanto a frase cresce, e a repetida também não.
+    s.phrase = 6; s.final = false;
+    std::map<uint64_t, int> ready;
+    std::string grown = "Uma primeira parte bem comprida desta frase traduzida,";
+    for (int i = 0; i < 12; ++i) {
+        grown += " mais" + std::to_string(i);
+        for (const auto& x : p.add(s, grown)) ready[x.phrase] += x.final;
+    }
+    CHECK(ready.size() >= 2 && ready[48] == 1);
+    s.final = true;
+    CHECK(!p.add(s, grown).empty() && p.add(s, grown).empty());
 
     // Texto que já está na tela não encolhe quando chega uma versão nova.
     Timeline t;
@@ -259,6 +382,24 @@ static void testModelFile() {
     CHECK(read(GgufMaker().text("general.architecture", "asr").text("asr.head_type", "tdt").num("asr.encoder.cache_supported", 1).make()).unfit(ModelKind::Speech) == "subtitles.model.not_live");
     CHECK(read(GgufMaker().text("general.architecture", "asr").text("asr.head_type", "rnnt").make()).unfit(ModelKind::Speech) == "subtitles.model.not_live");
 
+    // Qwen3-ASR e o arquivo que ouve por ele.
+    const auto qwen = GgufMaker().text("general.architecture", "qwen3vl").text("tokenizer.chat_template", "...<asr_text>...").num("qwen3vl.embedding_length", 2048);
+    const auto mmproj = GgufMaker().text("general.architecture", "clip").num("clip.has_audio_encoder", 1).text("clip.audio.projector_type", "qwen3a");
+    m = read(qwen.make());
+    CHECK(m.unfit(ModelKind::Speech).empty() && m.chunkSpeech() && m.languageWarning("tr").empty() && m.unfit(ModelKind::Translate) == "subtitles.model.is_speech");
+    CHECK(read(GgufMaker().text("general.architecture", "qwen3vl").text("tokenizer.chat_template", "x").make()).unfit(ModelKind::Speech) == "subtitles.model.not_speech");
+    CHECK(read(GgufMaker().text("general.architecture", "qwen3_asr").make()).unfit(ModelKind::Speech) == "subtitles.model.other_program");
+    CHECK(read(GgufMaker().text("general.architecture", "whisper").make()).unfit(ModelKind::Speech) == "subtitles.model.other_speech");
+    CHECK(read("lmgg antigo").unfit(ModelKind::Speech) == "subtitles.model.other_speech");
+    CHECK(read(mmproj.make()).unfit(ModelKind::Speech) == "subtitles.model.is_companion");
+    const auto put = [&](const wchar_t* name, const std::string& bytes) { std::ofstream(dir / name, std::ios::binary | std::ios::trunc) << bytes; };
+    CHECK(m.findCompanion(file).empty());
+    put(L"mmproj-outro.gguf", GgufMaker(mmproj).num("clip.audio.projection_dim", 1024).make());   // o do 0.6B
+    put(L"mmproj-imagem.gguf", GgufMaker().text("general.architecture", "clip").num("clip.has_vision_encoder", 1).text("clip.projector_type", "qwen3vl_merger").num("clip.audio.projection_dim", 2048).make());
+    CHECK(m.findCompanion(file).empty());
+    put(L"MMPROJ-Тест.gguf", GgufMaker(mmproj).num("clip.audio.projection_dim", 2048).make());
+    CHECK(m.findCompanion(file).filename() == L"MMPROJ-Тест.gguf");
+
     // Cortado em qualquer ponto antes dos pesos, ou com lixo no meio: recusa, sem cair.
     const std::string good = chat.make();
     for (size_t n = 0; n + 600 <= good.size(); n += 3) CHECK(!read(good.substr(0, n)).unfit(ModelKind::Translate).empty());
@@ -271,6 +412,77 @@ static void testModelFile() {
     CHECK(ModelFile::read(dir).unfit(ModelKind::Translate) == "subtitles.model.unreadable");
     CHECK(ModelFile::read(dir / L"nada.gguf").unfit(ModelKind::Translate) == "subtitles.model.unreadable");
     fs::remove_all(dir);
+}
+
+// Corte do som em trechos, com "fala" feita de tom e silêncio.
+static void testCutter() {
+    using Cut = SpeechCutter;
+    struct Got { double begin, end, at; bool final; };
+    const auto run = [](const std::vector<std::pair<double, float>>& parts, float noise) {
+        Cut cut;
+        std::vector<Got> got;
+        double now = 0;
+        unsigned seed = 1;
+        size_t n = 0;
+        for (const auto& [seconds, level] : parts)
+            for (int step = 0; step < int(seconds * 1000 / 320); ++step) {
+                std::vector<float> a(Cut::kRate * 320 / 1000);
+                for (auto& x : a) { seed = seed * 1103515245 + 12345; x = level * std::sin(float(n++) * .1f) + noise * (float(seed >> 16 & 0x7FFF) / 16384.f - 1); }
+                cut.push(a.data(), a.size());
+                now += .32;
+                for (Cut::Piece p; cut.next(p);) {
+                    CHECK(p.end > p.begin && p.end <= cut.audio().size());
+                    got.push_back({double(cut.start()) / Cut::kRate, double(cut.start() + int64_t(p.end)) / Cut::kRate, now, p.final});
+                    if (p.final) cut.done(p);
+                }
+            }
+        return got;
+    };
+    CHECK(run({{10, 0.f}}, .001f).empty());   // só chiado
+    for (const float noise : {0.f, .004f}) {
+        const auto g = run({{2, 0.f}, {3.2, .2f}, {1.6, 0.f}, {2.56, .2f}, {1.6, 0.f}}, noise);
+        int finals = 0;
+        double end = 0;
+        for (const auto& x : g) {
+            CHECK(x.begin >= end - .001 && x.at - x.end < .33);   // nunca repete som de frase já fechada
+            if (x.final) { ++finals; end = x.end; }
+        }
+        CHECK(finals == 2 && g.size() >= 5 && g.front().begin > 1.4 && g.front().begin <= 2.0 && g.front().at < 3.7);
+    }
+    // Sem pausa nenhuma: corta sozinho, no ponto baixo, sem perder nem repetir som.
+    const auto g = run({{1, 0.f}, {10, .2f}, {.32, .02f}, {20, .2f}, {1.6, 0.f}}, .001f);
+    double end = -1;
+    int finals = 0;
+    for (const auto& x : g) {
+        CHECK(x.end - x.begin < 12.5);
+        if (!x.final) continue;
+        if (end >= 0) CHECK(std::abs(x.begin - end) < .001);
+        if (!finals++) CHECK(x.end > 10 && x.end < 13);
+        end = x.end;
+    }
+    CHECK(finals >= 3);
+
+    // Palavras que chegam várias de uma vez não têm pausa entre si, e a frase não se parte.
+    for (const bool steady : {false, true}) {
+        PhraseSplitter p(120);
+        p.update("um dois três quatro cinco", 2000, false, steady);
+        CHECK((p.update("um dois três quatro cinco seis sete", 4000, false, steady).size() == 1) == steady);
+        const auto end = p.update("um dois três quatro cinco seis sete", 4500, true, steady);
+        CHECK(end.back().final && (textOf(end.back().units) == "um dois três quatro cinco seis sete") == steady);
+    }
+
+    {   // a vírgula vira ponto só no fim: a frase segue inteira; com o ponto na hora, corta
+        PhraseSplitter p(120);
+        p.update("Gadi foi acusado de anular o ataque, uma versão que ele", 6000, false, true);
+        CHECK(p.update("Gadi foi acusado de anular o ataque. Uma versão que ele nega.", 9000, true, true).size() == 1);
+        p.update("Gadi foi acusado de anular o", 6000, false, true);
+        CHECK(p.update("Gadi foi acusado de anular o ataque. Uma versão", 7000, false, true).size() == 2);
+    }
+
+    const auto a = AsrAnswer::read("language Portuguese<asr_text>Boa noite. \n");
+    CHECK(a.language == "Portuguese" && a.text == "Boa noite.");
+    CHECK(AsrAnswer::read("language None<asr_text>").text.empty() && AsrAnswer::read("language None<asr_text>").language.empty());
+    CHECK(AsrAnswer::read("só texto").text == "só texto" && AsrAnswer::read("language Chinese,English<asr_text>x").language == "Chinese");
 }
 
 // Os estados que a tela mostra ao escolher modelo e ao atualizar o llama.cpp.
@@ -302,6 +514,35 @@ static void testModelsAndUpdate() {
         CHECK(!s.busy() && model().test == Test::None && !model().chosen.empty());   // cancelar mantém o que valia
         s.chooseModel(ModelKind::Translate, "");
         CHECK(model().chosen.empty() && model().warningKeys.empty() && !s.busy());
+    }
+    {   // modelo que precisa de um segundo arquivo
+        FakeSubtitleService s(o);
+        const auto speech = [&] { return s.model(ModelKind::Speech); };
+        s.chooseCompanion(ModelKind::Speech, "D:/m/mmproj.gguf");   // ninguém pediu: ignora
+        CHECK(speech().test == Test::None && !s.busy());
+        s.chooseModel(ModelKind::Speech, "D:/m/needs_companion.gguf");
+        CHECK(speech().test == Test::NeedsCompanion && !s.busy() && !speech().companionHint.empty() && speech().chosen.empty());
+        s.chooseCompanion(ModelKind::Speech, "D:/m/companion_wrong.gguf");
+        CHECK(speech().test == Test::NeedsCompanion && speech().reasonKey == "subtitles.model.companion_wrong");
+        s.cancelTask();
+        CHECK(speech().test == Test::None && speech().testing.empty() && speech().reasonKey.empty());
+        s.chooseModel(ModelKind::Speech, "D:/m/needs_companion.gguf");
+        s.chooseCompanion(ModelKind::Speech, "D:/m/mmproj.gguf");
+        CHECK(speech().test == Test::Testing && s.busy() && speech().companionHint.empty() && !s.runtime().speechToo);
+        t += o.testMs;
+        CHECK(speech().test == Test::Accepted && speech().companion == "D:/m/mmproj.gguf" && s.runtime().speechToo);
+        s.chooseCompanion(ModelKind::Speech, "D:/m/companion_wrong.gguf");   // trocar o que está em uso
+        CHECK(speech().test == Test::NeedsCompanion && speech().companion == "D:/m/mmproj.gguf");
+        s.cancelTask();
+        s.chooseCompanion(ModelKind::Speech, "D:/m/mmproj-2.gguf");
+        t += o.testMs;
+        CHECK(speech().chosen == "D:/m/needs_companion.gguf" && speech().companion == "D:/m/mmproj-2.gguf");
+        s.chooseModel(ModelKind::Speech, "D:\\m\\with_companion.gguf");
+        t += o.testMs;
+        CHECK(speech().companion == "D:\\m\\mmproj-with_companion.gguf");
+        s.chooseModel(ModelKind::Speech, "D:/m/outro.gguf");
+        t += o.testMs;
+        CHECK(speech().chosen == "D:/m/outro.gguf" && speech().companion.empty() && !s.runtime().speechToo);
     }
     {
         FakeSubtitleService s(o);
@@ -339,8 +580,12 @@ static void testModelsAndUpdate() {
 
 int main() {
     testPhrases();
+    testTinyText();
+    testTinyLanguage();
+    testTinyFake();
     testModelsAndUpdate();
     testModelFile();
+    testCutter();
     testLanguage();
     testPages();
     testTimeline();
