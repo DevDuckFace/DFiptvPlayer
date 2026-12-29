@@ -12,17 +12,19 @@
 
 namespace dfiptv::subtitles {
 
-inline constexpr uint32_t kProtocol = 6;
+inline constexpr uint32_t kProtocol = 9;
 
 enum class Msg : uint32_t {
     Audio = 1,    // app: fonte, pts, taxa, recomeço, amostras
     Target,       // app: idioma de destino
-    Ready = 10,   // auxiliar: kProtocol
+    Sound,        // app: volume (%) e corte do fundo do som que vai ao modelo; antes do primeiro áudio e a cada mudança
+    Ready = 10,   // auxiliar: kProtocol, e se quem ouve transcreve trechos
     Fail,         // auxiliar: chave de erro, detalhe técnico para o log (nunca fala nem texto)
     Phrase,       // auxiliar: PhraseUpdate
     Alive,        // auxiliar, a cada segundo: ms de áudio e número de frases descartados até agora
     Language,     // auxiliar, com o TinyASR em "auto": fonte, idioma ouvido, e ele de novo se falta o pacote
-    Tested,       // auxiliar aberto só para teste: "" ou a chave do motivo ou do aviso; depois, sai
+    Tested,       // auxiliar aberto só para teste: "" ou a chave do motivo; depois, sai
+    Mode,         // auxiliar, ao abrir: algum modelo não coube na placa (será lento)?, e um texto para o log
 };
 
 class Packer {

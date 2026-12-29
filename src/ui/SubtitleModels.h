@@ -15,11 +15,10 @@ namespace dfiptv::ui {
 class SubtitleModels {
 public:
     void tick(subtitles::SubtitleService& service) { m_speech.tick(service); }   // todo quadro
-    // `target`: idioma da legenda, por extenso.
-    void draw(subtitles::SubtitleService& service, App& app, const char* target);
+    void draw(subtitles::SubtitleService& service, App& app);
 
 private:
-    void drawModel(subtitles::SubtitleService& service, subtitles::ModelKind kind, App& app, const char* target, bool busy);
+    void drawModel(subtitles::SubtitleService& service, subtitles::ModelKind kind, App& app, bool busy);
     void drawRuntime(subtitles::SubtitleService& service, bool busy);
 
     SubtitleSpeech m_speech;

@@ -41,30 +41,34 @@ public:
     virtual bool isOpen() const = 0;
     virtual void open(const std::string& language) = 0;        // "pt-BR"... ou "auto"
     virtual void push(const float* samples, size_t count) = 0; // 16 kHz
+    // Som tratado, e ele sem o limitador: só interessa a quem procura as pausas pelo volume.
+    virtual void push(const float* samples, const float* /*loose*/, size_t count) { push(samples, count); }
     virtual bool next(Heard& out) = 0;
     virtual void close() = 0;
     // Descobre o idioma sozinho a cada frase e escreve várias palavras de uma vez: não há por que
     // reabrir ao fixar o idioma, e o rótulo dele vale mesmo antes do fim da frase.
     virtual bool byPhrase() const { return false; }
+    virtual void setTarget(const std::string&) {}   // o idioma da legenda: "pt"...
+    // Informa o idioma em Heard::language. Se não, vale o que o texto mostrar, e traduz mesmo sem saber.
+    virtual bool tellsLanguage() const { return true; }
     // Heard::language vale mais que o texto como prova do idioma.
     virtual bool sureOfLanguage() const { return false; }
     // As respostas chegam quando ficam prontas, não dentro de next(): é preciso perguntar mesmo sem som novo.
     virtual bool async() const { return false; }
     virtual uint64_t lostMs() const { return 0; }   // som que ele pulou por não dar conta
-    // Quanto do tempo da fala ele gasta para ouvi-la; `took` é o medido por fora.
-    virtual double share(double took) const { return took; }
 };
 
 class Speech : public Ear {
 public:
-    // `model`: nome do arquivo, na pasta atual. As ggml já têm de estar carregadas.
-    Speech(const std::wstring& dllDir, const char* model) {
+    // `model`: nome do arquivo, na pasta atual. As ggml já têm de estar carregadas. `gpu`: -1 = processador e RAM.
+    Speech(const std::wstring& dllDir, const char* model, int gpu) {
         const HMODULE dll = LoadLibraryW((dllDir + L"\\nemo_speech_asr_c-3.dll").c_str());
         load(dll, "nemo_speech_asr_version", version);
         load(dll, "nemo_speech_asr_create", create);
         load(dll, "nemo_speech_asr_destroy", destroy);
         load(dll, "nemo_speech_asr_recognition_options_default", optionsDefault);
         load(dll, "nemo_speech_asr_streaming_recognize", open_);
+        load(dll, "nemo_speech_asr_recognize_f32", recognize_);
         load(dll, "nemo_speech_asr_stream_push_f32", push_);
         load(dll, "nemo_speech_asr_stream_next", next_);
         load(dll, "nemo_speech_asr_stream_close", close_);
@@ -78,7 +82,7 @@ public:
         // Este módulo roda com o ggml do llama.cpp, e só estas duas versões foram testadas juntas.
         if (version() != std::string("nemo-speech-asr 0.4.0")) throw Failure("subtitles.error.start", "versao do modulo de fala");
 
-        nemo_speech_asr_backend_config    backend{sizeof backend, 0};
+        nemo_speech_asr_backend_config    backend{sizeof backend, gpu};
         nemo_speech_asr_model_config      file{sizeof file, model, nullptr};
         nemo_speech_asr_streaming_config  streaming{sizeof streaming, .16f, 1.92f, 1.92f, 3};   // blocos de 0,32 s
         nemo_speech_asr_endpointing_config pauses{sizeof pauses, true, false, 500};
@@ -88,7 +92,14 @@ public:
         config.model = &file;
         config.streaming = &streaming;
         config.endpointing = &pauses;
-        if (const auto e = create(&config, &m_recognizer)) fail(e);
+        auto e = create(&config, &m_recognizer);
+        if (e && !memory(e)) {   // os que não transcrevem ao vivo podem recusar estas duas
+            config.streaming = nullptr;
+            config.endpointing = nullptr;
+            m_recognizer = nullptr;
+            e = create(&config, &m_recognizer);
+        }
+        if (e) fail(e);
     }
     ~Speech() override {
         close();
@@ -98,7 +109,28 @@ public:
     Speech& operator=(const Speech&) = delete;
 
     bool isOpen() const override { return m_stream != nullptr; }
-    void open(const std::string& language) override {
+    void open(const std::string& language) override { if (const auto e = start(language)) fail(e); }
+    // Transcreve ao vivo? Se sim, fica aberto. Se não, só trechos prontos, com recognize().
+    bool live() {
+        const auto e = start("auto");
+        if (e && memory(e)) fail(e);
+        return !e;
+    }
+    // Um trecho pronto. false = ele não aceita este idioma ("" = nenhum); com `last`, vira falha.
+    bool recognize(const float* samples, size_t count, const std::string& language, Heard& out, bool last) {
+        auto o = optionsDefault();
+        o.language_code = language.empty() ? nullptr : language.c_str();
+        o.enable_automatic_punctuation = true;
+        nemo_speech_asr_result* r = nullptr;
+        const auto e = recognize_(m_recognizer, &o, samples, count, 16000, &r);
+        if (e == NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT && !last) return false;
+        if (e) fail(e);
+        if (r) { read(r, out); destroyResult(r); }
+        return true;
+    }
+
+private:
+    nemo_speech_asr_status start(const std::string& language) {
         close();
         auto o = optionsDefault();
         o.language_code = language.c_str();
@@ -110,8 +142,15 @@ public:
             o.language_code = other;
             e = open_(m_recognizer, &o, &m_stream);
         }
-        if (e) fail(e);
+        return e;
     }
+    void read(const nemo_speech_asr_result* r, Heard& out) const {
+        if (!alternatives(r)) return;
+        out.text = transcript(r, 0);
+        if (languageCount(r, 0) == 1) out.language = languageCode(r, 0, 0);
+    }
+
+public:
     void push(const float* samples, size_t count) override {
         if (count) if (const auto e = push_(m_stream, samples, count, 16000)) fail(e);
     }
@@ -122,10 +161,7 @@ public:
         out = {};
         out.final = isFinal(r);
         out.nowMs = int64_t(processed(r) * 1000.0);
-        if (alternatives(r)) {
-            out.text = transcript(r, 0);
-            if (languageCount(r, 0) == 1) out.language = languageCode(r, 0, 0);
-        }
+        read(r, out);
         destroyResult(r);
         return true;
     }
@@ -145,6 +181,7 @@ private:
     decltype(&nemo_speech_asr_destroy)                     destroy;
     decltype(&nemo_speech_asr_recognition_options_default) optionsDefault;
     decltype(&nemo_speech_asr_streaming_recognize)         open_;
+    decltype(&nemo_speech_asr_recognize_f32)               recognize_;
     decltype(&nemo_speech_asr_stream_push_f32)             push_;
     decltype(&nemo_speech_asr_stream_next)                 next_;
     decltype(&nemo_speech_asr_stream_close)                close_;

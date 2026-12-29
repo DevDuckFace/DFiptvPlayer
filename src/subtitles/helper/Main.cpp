@@ -5,11 +5,14 @@
 // Nada de fala ou texto vai para disco ou log, nem sai deste PC: só para o app, pelo cano, e para o
 // servidor de tradução (Server.h).
 
+#include "../CaptureFilter.h"
 #include "../Language.h"
+#include "../ModelFile.h"
 #include "../Pages.h"
 #include "../Protocol.h"
 #include "GpuMemory.h"
 #include "ChunkSpeech.h"
+#include "NemoPieces.h"
 #include "Resampler.h"
 #include "Speech.h"
 #include "TinySpeech.h"
@@ -35,6 +38,36 @@ void send(Packer p) {
     static std::mutex one;   // as threads de fala e de tradução escrevem
     std::lock_guard lock(one);
     if (!p.send(g_out)) ExitProcess(0);   // o app fechou
+}
+
+// A placa em uso ("" = sem memória própria, ou não se sabe), o que o Vulkan dizia haver livre nela
+// antes de abrirmos algo, e o tamanho dos modelos que ficam em servidores.
+std::wstring g_gpu;
+uint64_t     g_budget = 0, g_served = 0;
+
+std::optional<uint64_t> freeNow() { return g_gpu.empty() ? std::nullopt : freeDedicated(g_gpu); }
+
+// O que deixar livre para os vídeos. O servidor só enxerga o próprio orçamento (GpuMemory.h): a
+// diferença para o que há de verdade entra na sobra.
+uint64_t marginMb() {
+    const auto real = freeNow();
+    return 256 + (real && g_budget > *real ? (g_budget - *real) >> 20 : 0);
+}
+
+void tellMode(const std::string& who, Place place, bool opened) {
+    static constexpr const char* kWhere[] = {"na placa", "na placa e na RAM", "so no processador e na RAM"};
+    send(Packer(Msg::Mode).put(place != Place::Gpu).put(who + (opened ? ": aberto " : ": abrindo ") + kWhere[int(place)]));
+}
+
+void report(const Failure& e) {
+    std::string key = e.key;
+    if (key == "subtitles.error.crashed") {
+        // O servidor não diz por que parou. Se nem daria para abri-lo de novo na placa, foi a memória.
+        Server::stopAll();
+        Sleep(500);   // o Windows leva um instante para contar a memória devolvida
+        if (const auto free = freeNow(); free && *free < g_served + (uint64_t(500) << 20)) key = "subtitles.error.memory";
+    }
+    send(Packer(Msg::Fail).put(key).put(std::string(e.what())));
 }
 
 // O que chega do app, lido numa thread própria para nunca segurar quem envia.
@@ -70,7 +103,7 @@ public:
             try {
                 work();
             } catch (const Failure& e) {
-                send(Packer(Msg::Fail).put(std::string(e.key)).put(std::string(e.what())));
+                report(e);
                 ExitProcess(1);
             }
         }).detach();
@@ -141,8 +174,11 @@ public:
 
     void setTarget(const std::string& language) {
         m_target = language;
+        m_speech.setTarget(language);
         m_translations.clear();
     }
+
+    void setSound(int volume, bool cutBackground) { m_filter.set(volume, cutBackground); }
 
     void hear(const AudioBlock& b) {
         if (b.source != m_source) {
@@ -156,6 +192,7 @@ public:
             // um instante de silêncio fecha a frase e mantém o fluxo.
             const int64_t before = total();
             m_audio.insert(m_audio.end(), size_t(2 * kStep), 0.f);
+            m_loose.resize(m_audio.size());
             feed(before);
         }
         if (!m_resampler || m_resampler->rate() != b.rate) m_resampler.emplace(b.rate);
@@ -163,10 +200,14 @@ public:
         m_clock.push_back({total(), b.pts});
         const int64_t before = total();
         m_resampler->push(b.mono, m_audio);
+        const size_t old = m_loose.size();
+        m_loose.resize(m_audio.size());
+        m_filter.run(m_audio.data() + old, m_loose.data() + old, m_audio.size() - old);   // só o som novo: o guardado já foi tratado
         feed(before);
         if (m_audio.size() > 14 * kRate) {   // guarda 12 s, para ouvir de novo ao fixar o idioma
             m_audioStart += 2 * kRate;
             m_audio.erase(m_audio.begin(), m_audio.begin() + 2 * kRate);
+            m_loose.erase(m_loose.begin(), m_loose.begin() + 2 * kRate);
         }
         while (m_clock.size() > 1 && m_clock[1].first <= m_audioStart) m_clock.pop_front();
     }
@@ -182,6 +223,8 @@ private:
         m_splitter.reset();
         m_resampler.reset();
         m_audio.clear();
+        m_loose.clear();
+        m_filter.reset();
         m_clock.clear();
         ++m_phrase;
     }
@@ -201,7 +244,9 @@ private:
         const int opened = m_opened;
         while (at < total() && opened == m_opened) {   // se drain() reabriu, já passou tudo de novo
             const int64_t n = std::min(kStep, total() - at);
-            m_speech.push(m_audio.data() + (at - m_audioStart), size_t(n));
+            const float* samples = m_audio.data() + (at - m_audioStart);
+            if (m_filter.active()) m_speech.push(samples, m_loose.data() + (at - m_audioStart), size_t(n));
+            else m_speech.push(samples, size_t(n));
             at += n;
             drain();
         }
@@ -248,7 +293,8 @@ private:
         const bool sure = m_speech.sureOfLanguage() || !m_language.locked().empty();
         std::string spoken = m_speech.sureOfLanguage() ? baseLanguage(tag) : m_language.locked().empty() ? guessLanguage(text) : m_language.locked();
         if (spoken.empty() && (piece.final || m_speech.byPhrase()) && wordsIn(text) >= 4) spoken = baseLanguage(tag);
-        if (spoken.empty()) return;
+        const bool unknown = spoken.empty();
+        if (unknown && (m_speech.tellsLanguage() || (!piece.final && wordsIn(text) < 4))) return;
         m_spoken = spoken;
         // Com o idioma só presumido, o original não aparece: se fosse engano, a frase trocaria no meio.
         const bool original = m_spoken == m_target && (sure || m_original == m_phrase || piece.final || wordsIn(text) >= 7);
@@ -288,15 +334,17 @@ private:
     std::string              m_target = "pt", m_spoken;
     unsigned                 m_source = 0;
     uint64_t                 m_phrase = 1, m_original = 0;   // m_original: a última frase mostrada sem traduzir
-    std::vector<float>       m_audio;             // 16 kHz
+    CaptureFilter            m_filter;
+    std::vector<float>       m_audio, m_loose;    // 16 kHz, já tratado; m_loose, sem o limitador
     int64_t                  m_audioStart = 0;    // amostra absoluta de m_audio[0]
     int                      m_opened = 0;
     int64_t                  m_streamStart = 0;   // idem, do instante zero do fluxo aberto
     std::deque<std::pair<int64_t, int64_t>> m_clock;   // amostra absoluta, pts
 };
 
-// `models`: tamanho dos arquivos, que vão inteiros para a placa. `workMb`: o que mais é preciso.
-void loadGpu(const std::wstring& dir, uint64_t models, uint64_t workMb) {
+// `models`: tamanho dos arquivos. `workMb`: o que mais é preciso. Devolve se tudo cabe na placa;
+// senão, espera até `waitS` segundos por isso.
+bool loadGpu(const std::wstring& dir, uint64_t models, uint64_t workMb, int waitS) {
     const HMODULE ggml = LoadLibraryW((dir + L"\\ggml.dll").c_str()), base = GetModuleHandleW(L"ggml-base.dll");
     const char* (*commit)();
     void (*quiet)(void (*)(int, const char*, void*), void*);
@@ -319,21 +367,38 @@ void loadGpu(const std::wstring& dir, uint64_t models, uint64_t workMb) {
     if (commit() != std::string("a08d6ab72")) throw Failure("subtitles.error.start", "versao do ggml");
     quiet([](int, const char*, void*) {}, nullptr);
     loadAll(reinterpret_cast<const char*>(std::filesystem::path(dir).u8string().c_str()));
+    const uint64_t need = models + (workMb << 20);
     size_t best = 0, total = 0;
     bool gpu = false;
-    for (size_t i = 0; i < count(); ++i) {
-        if (type(device(i)) == 0 || type(device(i)) > 2) continue;   // 1 = placa, 2 = placa integrada
-        gpu = true;
-        size_t mine = 0;
-        memory(device(i), &mine, &total);
-        if (type(device(i)) == 1)   // a integrada usa a memória do PC
-            if (const auto real = freeDedicated(std::filesystem::path(reinterpret_cast<const char8_t*>(describe(device(i)))).wstring())) mine = std::min(mine, size_t(*real));
-        best = std::max(best, mine);
-    }
+    const auto measure = [&] {
+        best = 0;
+        for (size_t i = 0; i < count(); ++i) {
+            if (type(device(i)) == 0 || type(device(i)) > 2) continue;   // 1 = placa, 2 = placa integrada
+            gpu = true;
+            size_t mine = 0;
+            memory(device(i), &mine, &total);
+            const size_t budget = mine;
+            const auto name = std::filesystem::path(reinterpret_cast<const char8_t*>(describe(device(i)))).wstring();
+            const bool own = type(device(i)) == 1;   // a integrada usa a memória do PC
+            if (own)
+                if (const auto real = freeDedicated(name)) mine = std::min(mine, size_t(*real));
+            if (mine >= best) { g_gpu = own ? name : L""; g_budget = budget; }
+            best = std::max(best, mine);
+        }
+    };
+    measure();
     if (!gpu) throw Failure("subtitles.error.gpu", "nenhuma placa com Vulkan");
-    // Além dos modelos, uns 400 MB de trabalho e a sobra para o vídeo: melhor não abrir do que
-    // derrubar os canais. Com os modelos padrão, dá 2800 MB.
-    if (best < models + (workMb << 20)) throw Failure("subtitles.error.memory", "livre: " + std::to_string(best >> 20) + " MB");
+    for (; waitS > 0 && best < need; --waitS) { Sleep(1000); measure(); }
+    // Além dos modelos, uns 400 MB de trabalho e a sobra para o vídeo. Com os modelos padrão, dá 2800 MB.
+    send(Packer(Msg::Mode).put(best < need).put("memoria da placa: " + std::to_string(best >> 20) + " MB livres, " + std::to_string(need >> 20) + " MB para caber tudo"));
+    return best >= need;
+}
+
+// Um número que o app deixou no ambiente deste processo; 0 = nada.
+int fromApp(const wchar_t* name) {
+    wchar_t v[16];
+    const DWORD n = GetEnvironmentVariableW(name, v, 16);
+    return n && n < 16 ? _wtoi(v) : 0;
 }
 
 int run(wchar_t** arg) {
@@ -368,12 +433,25 @@ int run(wchar_t** arg) {
         send(Packer(Msg::Tested).put(tryTiny(*ear, std::filesystem::path(tiny[0]).string())));
         ExitProcess(0);
     }
-    for (const int i : {5, 6, 8}) if (!onCpu || i == 6) if (const auto size = std::filesystem::file_size(arg[i], ec); !ec) models += size;
-    const std::wstring companion = arg[8], trial = arg[9] ? arg[9] : L"";   // trial: "fala", ou o idioma em que o tradutor será testado
-    loadGpu(arg[4], models, onCpu ? 500 : companion.empty() ? 806 : 1000);   // medido além dos arquivos: 967 MB com o Qwen3-ASR; só a tradução, 105, mais a mesma folga
+    const auto bytesOf = [&](const wchar_t* path) {   // com todas as partes, se for dividido
+        uint64_t all = 0;
+        for (const auto& p : ModelFile::partsOf(path)) if (const auto size = std::filesystem::file_size(p, ec); !ec) all += size;
+        return all;
+    };
+    for (const int i : {5, 6, 8}) if (!onCpu || i == 6) models += bytesOf(arg[i]);
+    const bool onLlama = !onCpu && !ModelFile::read(arg[5]).speech();   // a arquitetura "asr" é do NeMo, que não usa mmproj
+    const std::wstring companion = arg[8], trial = arg[9] ? arg[9] : L"";   // trial: "abre-fala" ou "abre", para um modelo da pessoa; "fala", ou o idioma em que o tradutor será testado
+    // Com folga, tudo inteiro na placa. Sem ela, a placa e a RAM dividem os modelos: mais lento, mas roda.
+    // `level`: 1 = a memória acabou com a legenda funcionando; 2 = nem dividindo abriu.
+    const int level = fromApp(L"DFIPTV_LEGENDA_NIVEL");
+    bool room = loadGpu(arg[4], models, onCpu ? 500 : onLlama ? 1000 : 806, fromApp(L"DFIPTV_LEGENDA_ESPERA"));   // medido além dos arquivos: 967 MB com o Qwen3-ASR; só a tradução, 105, mais a mesma folga
+    room = room && !level;
+    Server::fit = {level > 1 ? Place::Ram : room ? Place::Gpu : Place::Shared, marginMb, tellMode};
+    g_served = bytesOf(arg[6]);
+    if (onLlama) g_served = models;
     std::unique_ptr<Ear> ear;
     if (onCpu) ear = openTiny();
-    else if (!companion.empty()) ear = std::make_unique<ChunkSpeech>(arg[7], arg[5], companion);
+    else if (onLlama) ear = std::make_unique<ChunkSpeech>(arg[7], arg[5], companion);
     else {
         const std::filesystem::path model = arg[5];
         // A biblioteca abre o arquivo com nome em ANSI, que aqui é UTF-8 (res\legenda.manifest, desde o
@@ -381,19 +459,40 @@ int run(wchar_t** arg) {
         SetCurrentDirectoryW(model.parent_path().c_str());
         std::string file(size_t(WideCharToMultiByte(CP_ACP, 0, model.filename().c_str(), -1, nullptr, 0, nullptr, nullptr)), '\0');
         WideCharToMultiByte(CP_ACP, 0, model.filename().c_str(), -1, file.data(), int(file.size()), nullptr, nullptr);
-        ear = std::make_unique<Speech>(arg[3], file.c_str());
-        // aquece a placa antes de dizer que está pronta
-        const std::vector<float> silence(Resampler::kRate / 25);
-        ear->open("auto");
-        Heard h;
-        for (int i = 0; i < 75; ++i) { ear->push(silence.data(), silence.size()); while (ear->next(h)) {} }
-        ear->close();
+        const auto openSpeech = [&](Place place) {
+            tellMode("fala", place, false);
+            auto speech = std::make_unique<Speech>(arg[3], file.c_str(), place == Place::Ram ? -1 : 0);
+            if (speech->live()) {   // aquece antes de dizer que está pronta
+                const std::vector<float> silence(Resampler::kRate / 25);
+                Heard h;
+                for (int i = 0; i < 75; ++i) { speech->push(silence.data(), silence.size()); while (speech->next(h)) {} }
+                speech->close();
+                ear = std::move(speech);
+            } else ear = std::make_unique<NemoPieces>(std::move(speech));
+            tellMode("fala", place, true);
+        };
+        Place place = Server::fit.first;
+        if (level == 1)   // já faltou uma vez: só volta à placa se couber
+            if (const auto free = freeNow(); free && *free < std::filesystem::file_size(model, ec) + (uint64_t(400) << 20)) place = Place::Ram;
+        try {
+            openSpeech(place);
+        } catch (const Failure& e) {
+            if (place == Place::Ram || std::string(e.what()).rfind("fala, codigo", 0) != 0) throw;
+            ear.reset();
+            openSpeech(Place::Ram);
+        }
     }
-    if (trial == L"fala") {
-        send(Packer(Msg::Tested).put(trySpeech(*ear)));
+    if (trial == L"fala" || trial == L"abre-fala") {
+        const std::string result = trySpeech(*ear);
+        send(Packer(Msg::Tested).put(trial == L"fala" ? result : std::string()));
         ExitProcess(0);
     }
     Translator translator(arg[7], arg[6]);
+    if (trial == L"abre") {
+        translator.translate("Good evening, and thank you for watching the news with us tonight.", "pt", "", [] { return false; });
+        send(Packer(Msg::Tested).put(std::string()));
+        ExitProcess(0);
+    }
     if (!trial.empty()) {
         send(Packer(Msg::Tested).put(tryTranslation(translator, std::filesystem::path(trial).string())));
         ExitProcess(0);
@@ -401,7 +500,7 @@ int run(wchar_t** arg) {
     for (const char* s : {"Good evening.", "The government announced a new plan for public transport this morning, and it starts next week."})
         translator.translate(s, "pt", "", [] { return false; });
     SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
-    send(Packer(Msg::Ready).put(kProtocol));
+    send(Packer(Msg::Ready).put(kProtocol).put(ear->byPhrase()));
 
     TranslationQueue translations(translator);
     Listener listener(*ear, translations);
@@ -421,6 +520,11 @@ int run(wchar_t** arg) {
         Message m = std::move(queue.front());
         queue.pop_front();
         if (m.type == Msg::Target) listener.setTarget(m.text());
+        if (m.type == Msg::Sound) {
+            const int volume = m.get<int>();
+            const bool cut = m.get<bool>();
+            if (m.ok) listener.setSound(volume, cut);
+        }
         if (m.type != Msg::Audio) continue;
         AudioBlock b;
         b.source = m.get<unsigned>();
@@ -433,7 +537,8 @@ int run(wchar_t** arg) {
         // mais rápido que a fala). Só pula o que ficou para trás se nem assim der conta.
         const int64_t blockMs = int64_t(b.mono.size()) * 1000 / b.rate;
         static bool skipped = false;
-        if (int64_t(queue.size()) * blockMs > 5000 || (skipped && int64_t(queue.size()) * blockMs > 300)) {
+        const int64_t most = Server::fit.first == Place::Gpu ? 5000 : 12000;   // com um modelo na RAM, cada resposta demora
+        if (int64_t(queue.size()) * blockMs > most || (skipped && int64_t(queue.size()) * blockMs > 300)) {
             skipped = true;
             dropped += blockMs;
             continue;
@@ -452,7 +557,7 @@ int wmain(int argc, wchar_t** argv) {
     try {
         return run(argv);
     } catch (const Failure& e) {
-        send(Packer(Msg::Fail).put(std::string(e.key)).put(std::string(e.what())));
+        report(e);
     } catch (const std::exception&) {
         send(Packer(Msg::Fail).put(std::string("subtitles.error.start")).put(std::string("excecao")));
     }

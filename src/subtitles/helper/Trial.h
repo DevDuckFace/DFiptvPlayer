@@ -1,6 +1,7 @@
 #pragma once
 // O teste curto de um modelo que a pessoa escolheu, ou de uma versão nova do llama.cpp, antes de
-// passar a usar. Cada um devolve uma chave de kModelReasons, um aviso de kModelWarnings, ou "".
+// passar a usar. O modelo da pessoa só precisa abrir e responder sem erro: se responde mal, ela verá.
+// Os outros dois testes são exigentes. "" = passou; senão, uma chave qualquer, que o app traduz para a dele.
 
 #include "../Language.h"
 #include "Resampler.h"
@@ -11,7 +12,6 @@
 #include <sapi.h>
 
 #include <algorithm>
-#include <chrono>
 #include <string>
 #include <vector>
 
@@ -19,6 +19,8 @@
 #pragma comment(lib, "sapi.lib")
 
 namespace dfiptv::subtitles {
+
+inline constexpr const char* kBadAnswer = "subtitles.model.unsupported";
 
 inline std::string tryTranslation(Translator& translator, const std::string& target) {
     static const std::vector<std::string> english = {
@@ -31,21 +33,16 @@ inline std::string tryTranslation(Translator& translator, const std::string& tar
         "Se esperan lluvias fuertes en el norte del país y las escuelas estarán cerradas mañana."};
     const std::string from = target == "en" ? "es" : "en";
     std::string all;
-    int slowest = 0, answered = 0;
+    int answered = 0;
     for (const auto& phrase : from == "en" ? english : spanish) {
-        translator.translate(phrase, target, "", [] { return false; });   // a primeira vez prepara a placa
-        const auto began = std::chrono::steady_clock::now();
-        const std::string out = translator.translate(phrase + " ", target, "", [&] { return std::chrono::steady_clock::now() - began > std::chrono::seconds(15); });
-        slowest = std::max(slowest, int(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()));
+        const std::string out = translator.translate(phrase, target, "", [] { return false; });
         if (out.empty() || out == phrase || columnsOf(out) > 40 + 3 * columnsOf(phrase)) continue;
         ++answered;
         all += out + " ";
     }
-    if (slowest > 3000) return "subtitles.model.too_slow";
-    if (answered < 2) return "subtitles.model.no_answer";
+    if (answered < 2) return kBadAnswer;
     const std::string language = guessLanguage(all);
-    if (!language.empty() && language != target) return "subtitles.model.wrong_language";
-    return slowest > 1000 ? "subtitles.model.warn_slow" : "";
+    return !language.empty() && language != target ? kBadAnswer : "";
 }
 
 template <class T> void release(T*& p) { if (p) p->Release(); p = nullptr; }
@@ -121,7 +118,7 @@ inline std::string tryTiny(TinySpeech& speech, const std::string& language) {
             current = h.text;
             if (h.final) { text += current + " "; current.clear(); }
         }
-    if (speech.behindMs() >= 160 || (counts && columnsOf(text + current) < 10)) return "subtitles.model.no_answer";
+    if (speech.behindMs() >= 160 || (counts && columnsOf(text + current) < 10)) return kBadAnswer;
     return "";
 }
 
@@ -131,7 +128,6 @@ inline std::string trySpeech(Ear& speech) {
     audio.resize(audio.size() + size_t(3 * Resampler::kRate));   // a pausa final fecha a frase
     speech.open("auto");
     std::string text, current;
-    const auto began = std::chrono::steady_clock::now();
     for (size_t at = 0; at < audio.size(); at += 5120) {
         speech.push(audio.data() + at, std::min<size_t>(5120, audio.size() - at));
         for (Heard h; speech.next(h);) {
@@ -141,10 +137,7 @@ inline std::string trySpeech(Ear& speech) {
     }
     text += current;
     speech.close();
-    const double took = speech.share(std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count() * Resampler::kRate / double(audio.size()));
-    if (took > .8) return "subtitles.model.too_slow";   // 1 = leva para ouvir o mesmo tempo que a fala
-    if (spoke && columnsOf(text) < 10) return "subtitles.model.no_answer";   // sem voz no Windows, basta ter aberto e ouvido o silêncio
-    return took > .4 ? "subtitles.model.warn_slow" : "";
+    return spoke && columnsOf(text) < 10 ? kBadAnswer : "";   // sem voz no Windows, basta ter aberto e ouvido o silêncio
 }
 
 } // namespace dfiptv::subtitles

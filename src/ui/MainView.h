@@ -8,6 +8,7 @@
 #include "ui/FavoritesView.h"
 #include "subtitles/SubtitleService.h"
 #include "ui/PlaylistPanel.h"
+#include "ui/SubtitleCapture.h"
 #include "ui/SubtitleLook.h"
 #include "ui/SubtitleModels.h"
 #include "ui/SubtitleView.h"
@@ -63,7 +64,8 @@ private:
     // Legendas automáticas.
     void syncSubtitles(const std::vector<Status>& status);   // canal, idioma e texto do momento
     bool subtitlesOn() const;                                // ligadas e instaladas
-    void updateDecoder();                                    // com legendas, os vídeos usam o processador
+    bool videosOnCpu() const;                                // o único lugar que decide entre placa e processador
+    void updateDecoder(bool byHand = false);                 // byHand: a pessoa escolheu na Config, sem espera nem aviso
     const char* decoderNotice();                             // o aviso da troca, enquanto vale; "" sem aviso
     void setSubtitles(bool on);                              // sem o pacote, explica como instalar
     bool subtitlesMissing() const;                           // o pacote não foi instalado
@@ -115,9 +117,11 @@ private:
     SubtitleView                         m_subtitleView;
     SubtitleModels                       m_subtitleModels;
     SubtitleLook                         m_subtitleLook;
+    SubtitleCapture                      m_subtitleCapture;
     int                                  m_subtitleSent = -1;        // idioma informado ao motor
-    double                               m_decoderAt = 0.0;          // quando passar para a placa ou para o processador
-    enum class Notice { None, ToCpu, ToGpu };
+    double                               m_decoderAt = -1.0;         // quando passar para a placa ou para o processador (< 0 = sem troca a fazer)
+    bool                                 m_decoderSubs = false;      // as legendas estavam ligadas na última decisão
+    enum class Notice { None, ToCpu, ToGpu, ModelCpu, ModelGpu };    // Model*: as legendas já estavam ligadas, mudou quem ouve
     Notice                               m_notice = Notice::None;
     double                               m_noticeUntil = 0.0;        // 0 = ainda não apareceu
     bool                                 m_askInstall = false;       // abrir o aviso neste quadro

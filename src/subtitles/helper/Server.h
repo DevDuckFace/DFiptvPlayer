@@ -25,14 +25,25 @@
 
 namespace dfiptv::subtitles {
 
+// Onde um modelo fica: inteiro na placa, o que couber nela e o resto na RAM, ou só no processador e na RAM.
+enum class Place { Gpu, Shared, Ram };
+
 class Server {
 public:
     using Cancelled = std::function<bool()>;
 
+    // Vale para todos os servidores deste processo; decidido antes de abrir o primeiro.
+    struct Fit {
+        Place first = Place::Gpu;            // por onde começar; se não abrir, passa ao seguinte
+        std::function<uint64_t()> marginMb;  // em Shared: quanto deixar livre na placa
+        std::function<void(const std::string& who, Place, bool opened)> tell = [](const std::string&, Place, bool) {};
+    };
+    static inline Fit fit;
+
     // Volta quando o modelo já está na placa.
-    // `mmproj`: o segundo arquivo dos modelos que ouvem; vazio = só texto. O detalhe das falhas
-    // começa por quem falhou: é assim que o app sabe qual escolha deixar de lado.
-    Server(const std::wstring& dir, const std::wstring& model, const std::wstring& mmproj = {}) : m_who(mmproj.empty() ? "servidor" : "fala, servidor") {
+    // `mmproj`: o segundo arquivo dos modelos que ouvem; vazio = sem ele. O detalhe das falhas
+    // começa por quem falhou: é assim que o app sabe qual escolha deixar de lado. `context`: em tokens.
+    Server(const std::wstring& dir, const std::wstring& model, const std::wstring& mmproj = {}, int context = 1024, bool speech = false) : m_who(speech ? "fala, servidor" : "servidor"), m_context(context) {
         WSADATA wsa;
         WSAStartup(MAKEWORD(2, 2), &wsa);
         unsigned char random[24];
@@ -45,11 +56,18 @@ public:
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         SetInformationJobObject(m_job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
 
-        for (int attempt = 0; attempt < 3; ++attempt) {   // outro programa pode pegar a porta antes dele
+        s_jobs.push_back(m_job);
+
+        // Falta de memória na placa não impede ninguém de rodar, só deixa mais lento. São sempre três
+        // tentativas, também porque outro programa pode pegar a porta antes dele.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            m_place = Place(std::min(int(fit.first) + attempt, int(Place::Ram)));
+            if (m_place != Place::Gpu) fit.tell(m_who, m_place, false);
             m_port = freePort();
             start(dir, model, mmproj);
             if (waitReady()) {
                 SetPriorityClass(m_process, NORMAL_PRIORITY_CLASS);
+                fit.tell(m_who, m_place, true);
                 return;
             }
         }
@@ -57,6 +75,9 @@ public:
     }
     Server(const Server&) = delete;   // vive até o fim do processo
     Server& operator=(const Server&) = delete;
+
+    // Fecha já os que este processo abriu, para a memória deles voltar.
+    static void stopAll() { for (const HANDLE job : s_jobs) TerminateJobObject(job, 1); }
 
     // `body` nulo = GET. Resposta nula = cancelado. Cancelar fecha a conexão, e o servidor para de gerar.
     nlohmann::json ask(const char* path, const nlohmann::json& body, const Cancelled& cancelled) {
@@ -113,8 +134,7 @@ private:
     void start(const std::wstring& dir, const std::wstring& model, const std::wstring& mmproj) {
         // --cache-ram 0: por padrão ele guardaria até 8 GB de conversas antigas na RAM.
         std::wstring cmd = L"\"" + dir + L"\\llama-server.exe\" -m \"" + model + L"\"" + (mmproj.empty() ? L"" : L" --mmproj \"" + mmproj + L"\"") + L" --host 127.0.0.1 --port " + std::to_wstring(m_port)
-            + L" -ngl 99 -c 1024 -b 512 -ub 512 -np 1 -t 2 -tb 2 --threads-http 2 --cache-ram 0 --load-mode none -fit off"
-              L" --jinja --offline --no-slots --no-ui --log-disable";
+            + options() + L" -c " + std::to_wstring(m_context) + L" -b 512 -ub 512 -np 1 --threads-http 2 --cache-ram 0 --jinja --offline --no-slots --no-ui --log-disable";
         // A chave vai pelo ambiente, que os outros programas não veem na lista de processos. As
         // LLAMA_* que a pessoa tenha no Windows mudariam as opções daqui.
         std::wstring env;
@@ -139,6 +159,21 @@ private:
         if (m_process) CloseHandle(m_process);
         m_process = pi.hProcess;
         m_pid = pi.dwProcessId;
+    }
+
+    std::wstring options() const {
+        if (m_place == Place::Gpu) return L" -ngl 99 -t 2 -tb 2 --load-mode none -fit off";
+        const std::wstring n = std::to_wstring(std::min(4, cores())), threads = L" -t " + n + L" -tb " + n;
+        // mmap: o Windows pode soltar páginas do modelo se a RAM apertar.
+        if (m_place == Place::Ram) return L" -ngl 0 -dev none --no-mmproj-offload --load-mode mmap -fit off" + threads;
+        return L" -ngl auto --load-mode none -fit on -fitc 1024 -fitt " + std::to_wstring(fit.marginMb ? fit.marginMb() : 256) + threads;
+    }
+    static int cores() {   // processadores físicos
+        DWORD size = 0;
+        GetLogicalProcessorInformation(nullptr, &size);
+        std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> all(size / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+        if (all.empty() || !GetLogicalProcessorInformation(all.data(), &size)) return 2;
+        return std::max(1, int(std::count_if(all.begin(), all.end(), [](const auto& i) { return i.Relationship == RelationProcessorCore; })));
     }
 
     bool waitReady() {
@@ -179,7 +214,8 @@ private:
             at += size_t(n);
         }
         std::string in;
-        for (const auto began = std::chrono::steady_clock::now(); std::chrono::steady_clock::now() - began < std::chrono::seconds(60);) {
+        const std::chrono::seconds limit(m_place == Place::Gpu ? 60 : 180);
+        for (const auto began = std::chrono::steady_clock::now(); std::chrono::steady_clock::now() - began < limit;) {
             if (cancelled()) return {};
             fd_set ready;
             FD_ZERO(&ready);
@@ -209,8 +245,11 @@ private:
     }
 
     std::string    m_who, m_key;
+    int            m_context;
     unsigned short m_port = 0;
     HANDLE         m_job = nullptr, m_process = nullptr;
+    static inline std::vector<HANDLE> s_jobs;
+    Place          m_place = Place::Gpu;
     DWORD          m_pid = 0;
 };
 

@@ -54,7 +54,7 @@ struct Stats {
     int      partialMs = 0;    // de ouvir a fala até o texto parcial ficar pronto; negativo = antes
     int      translateMs = 0;  // idem, até a tradução (última frase)
     uint64_t droppedMs = 0;    // áudio descartado para não acumular atraso
-    bool     behind = false;   // nos últimos 10 s, parte da fala ficou sem legenda: a placa está ocupada
+    bool     behind = false;   // nos últimos 10 s, parte da fala ficou sem legenda: a placa está ocupada. Sempre false com algum modelo na RAM: aí o atraso é esperado
 };
 
 enum class ModelKind { Translate, Speech };
@@ -66,8 +66,8 @@ struct ModelStatus {
         Testing,    // conferindo e experimentando `testing`; a legenda para enquanto isso
         Accepted,   // o último escolhido passou e já é o `chosen`
         Rejected,   // não passou: ver reasonKey. Continua valendo o que estava
-        NeedsCompanion,   // `testing` serve, mas falta o arquivo de áudio dele (mmproj): chooseCompanion().
-                          // Com reasonKey, o que acabou de ser apontado não combina; dá para apontar outro
+        NeedsCompanion,   // `testing` abriu, mas não ouve sem o arquivo de áudio dele (mmproj): chooseCompanion(). Não é recusa.
+                          // Com reasonKey, o que acabou de ser apontado não abre ou está incompleto; dá para apontar outro
     };
     std::string              chosen;       // caminho escolhido e aceito; "" = padrão
     std::string              name;         // nome que o modelo em uso dá a si mesmo
@@ -75,8 +75,8 @@ struct ModelStatus {
     Test                     test = Test::None;
     std::string              testing;      // caminho do último testado (Testing, Accepted ou Rejected)
     std::string              reasonKey;    // "subtitles.model.*", só em Rejected
-    std::vector<std::string> warningKeys;  // "subtitles.model.warn_*": funciona, mas... (sobre o em uso)
-    std::string              companion;    // caminho do mmproj em uso com o `chosen`; "" = ele não precisa
+    std::string              companion;    // caminho do mmproj em uso com o `chosen`; "" = nenhum
+    bool                     takesCompanion = false;   // o de fala escolhido roda no llama.cpp: dá para trocar o mmproj dele, ou apontar um, também se o arquivo sumiu
     std::string              companionHint;   // só em NeedsCompanion: o nome provável do arquivo que falta
     std::string              fallbackKey;  // o escolhido não pôde ser usado agora e vale o padrão. "" = tudo certo
 };
@@ -99,7 +99,7 @@ struct RuntimeStatus {
     std::string found, foundDate;   // "b13729", "2026-12-27"
     uint64_t    foundBytes = 0, doneBytes = 0;
     std::string reasonKey;          // "subtitles.update.*", só em Failed
-    bool        speechToo = false;  // o modelo de fala em uso também roda nela (Qwen3-ASR); o padrão, não
+    bool        speechToo = false;  // o modelo de fala em uso também roda nela (os do llama.cpp); o padrão, não
 };
 
 // Um pacote de idiomas do TinyASR. Cada idioma está em um pacote só.
@@ -118,7 +118,8 @@ struct TinyStatus {
         Testing,       // conferindo se abre e transcreve
         Failed,        // ver reasonKey. O que já foi baixado inteiro continua valendo
     };
-    bool        inUse = false;         // a fala em uso é o TinyASR
+    bool        inUse = false;         // a escolha de fala em uso é o TinyASR
+    bool        active = false;        // e é ele que ouve: false também quando não abriu e o padrão, que usa a placa, assumiu
     std::string language = "auto";     // "auto" ou um código; o que a pessoa escolheu
     std::vector<TinyPack> packs;       // todos, em ordem fixa
     uint64_t    baseBytes = 0;         // programa, detector de idioma e de fala; 0 = já instalados
@@ -132,6 +133,14 @@ struct TinyStatus {
     std::string detected;              // em "auto": o idioma do canal ouvido agora; "" = ainda não se sabe
     std::string missing;               // em "auto": o detectado, quando o pacote dele não foi baixado
 };
+
+// O som que vai para o modelo de fala. O que a pessoa ouve no vídeo nunca muda.
+struct CaptureSound {
+    int  volume = 100;            // %, de kCaptureVolumeMin a kCaptureVolumeMax
+    bool cutBackground = false;   // equalização: menos grave e batida, mais voz e agudo
+    bool operator==(const CaptureSound&) const = default;
+};
+inline constexpr int kCaptureVolumeMin = 100, kCaptureVolumeMax = 500;
 
 class SubtitleService {
 public:
@@ -158,6 +167,11 @@ public:
     // Um dos nove idiomas do app: "pt", "en", "es", "fr", "de", "it", "tr", "ru", "zh".
     virtual void setTargetLanguage(const std::string& code) = 0;
 
+    // Vale na hora, sem reabrir nada, com a legenda ligada ou não e também com busy(). Pode ser chamado a
+    // cada quadro. O volume é limitado à faixa, e a escolha fica guardada pelo próprio serviço.
+    virtual void         setCaptureSound(const CaptureSound& sound) = 0;
+    virtual CaptureSound captureSound() const = 0;
+
     virtual Status  status() const = 0;
     // O que mostrar agora: nunca antes de a fala ser ouvida, e some sozinha depois de lida.
     // Confere AudioInput::source a cada chamada, então, assim que o canal muda, fica vazia, e
@@ -180,10 +194,10 @@ public:
     //
     // Confere, abre e experimenta o arquivo em segundo plano; só troca se passar. "" volta ao padrão
     // na hora, sem teste. Caminho em UTF-8.
-    // Se o modelo precisa de um mmproj e há um que combina na mesma pasta, ele é usado sozinho.
+    // Se há um mmproj que combina na mesma pasta, ele é usado sozinho; senão, o modelo é experimentado sem.
     virtual void        chooseModel(ModelKind kind, const std::string& path) = 0;
-    // O mmproj de `testing`, em NeedsCompanion, ou outro para o `chosen` que já usa um. Combinando, o
-    // teste começa; senão, fica em NeedsCompanion com o motivo. cancelTask() desiste, e o que valia continua.
+    // O mmproj de `testing`, em NeedsCompanion, ou para o `chosen`, se takesCompanion. Se estiver inteiro,
+    // o teste começa; senão, fica em NeedsCompanion com o motivo. cancelTask() desiste, e o que valia continua.
     virtual void        chooseCompanion(ModelKind kind, const std::string& path) = 0;
     virtual ModelStatus model(ModelKind kind) const = 0;
 
@@ -209,25 +223,10 @@ public:
 inline constexpr const char* kModelReasons[] = {
     "subtitles.model.unreadable",     // não existe ou não abre
     "subtitles.model.not_gguf",       // não é GGUF, ou está incompleto
-    "subtitles.model.split",          // um pedaço de modelo dividido em vários arquivos
-    "subtitles.model.is_speech",      // escolhido para traduzir, mas é de fala
-    "subtitles.model.not_speech",     // escolhido para ouvir, mas não é mesmo de fala
-    "subtitles.model.other_speech",   // é de fala, mas de um tipo que o app não usa (Whisper e outros)
-    "subtitles.model.other_program",  // Qwen3-ASR feito para o transcribe.cpp; o do ggml-org serve
     "subtitles.model.is_companion",   // apontou o mmproj no lugar do modelo
-    "subtitles.model.companion_wrong",   // o arquivo apontado não é o mmproj deste modelo
-    "subtitles.model.not_live",       // de fala, mas só transcreve arquivo inteiro
-    "subtitles.model.no_chat",        // não traz o formato de conversa
-    "subtitles.model.unsupported",    // o programa não conhece este modelo; atualizar pode resolver
-    "subtitles.model.memory",         // não cabe na memória de vídeo livre
-    "subtitles.model.no_answer",      // abriu, mas não traduziu ou não transcreveu
-    "subtitles.model.wrong_language", // respondeu, mas não no idioma da legenda ({idioma})
-    "subtitles.model.too_slow",
-};
-inline constexpr const char* kModelWarnings[] = {
-    "subtitles.model.warn_language",  // o idioma da legenda não está entre os que ele informa ({idioma})
-    "subtitles.model.warn_unknown",   // ele não informa que idiomas conhece
-    "subtitles.model.warn_slow",      // passa, mas a legenda deve atrasar
+    "subtitles.model.companion_wrong",   // o arquivo apontado como mmproj não abre, não é GGUF ou está incompleto
+    "subtitles.model.unsupported",    // não abriu nem só na RAM: o programa não o conhece; atualizar pode resolver
+    "subtitles.model.no_audio",       // abriu, mas com este mmproj não ouve
 };
 inline constexpr const char* kModelFallbacks[] = {
     "subtitles.model.gone",           // o arquivo não está mais lá
@@ -240,7 +239,6 @@ inline constexpr const char* kUpdateReasons[] = {
     "subtitles.update.corrupt",       // tamanho ou SHA256 não bate
     "subtitles.update.disk",          // sem espaço ou sem permissão
     "subtitles.update.test",          // não abriu ou não traduziu
-    "subtitles.update.memory",        // sem memória de vídeo livre para testar
 };
 
 inline constexpr const char* kTinyReasons[] = {

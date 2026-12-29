@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -40,7 +41,9 @@ struct Handle {
 // O processo auxiliar. Morre com este objeto, e com o app mesmo que o app caia: quem o mata é o
 // Windows, ao fechar o Job.
 struct Files : Paths {
-    std::string companion;   // o mmproj do modelo de fala; "" = ele não precisa
+    std::string companion;   // o mmproj do modelo de fala; "" = nenhum. Se ele é do NeMo ou do llama.cpp, o auxiliar vê no arquivo
+    int         level = 0;   // 0 = na placa, se couber; 1 = a placa e a RAM dividem os modelos; 2 = só na RAM
+    int         waitS = 0;   // quanto esperar para caber na placa, antes de dividir
     // Fala com o TinyASR: `speechModel` é o programa dele, e `companion`, como abri-lo.
     void useTiny(const std::filesystem::path& folder, const std::string& language, int threads) {
         speechModel = util::narrow((folder / L"1" / L"dfiptv-tinyasr.exe").wstring());
@@ -79,9 +82,18 @@ public:
         std::wstring cmd = L"\"" + exe + L"\" " + std::to_wstring(uintptr_t(childIn.h)) + L" " + std::to_wstring(uintptr_t(childOut.h));
         for (const auto* s : {&p.speechDlls, &p.llamaDlls, &p.speechModel, &p.translateModel, &p.llamaServer, &p.companion}) cmd += L" \"" + util::widen(*s) + L"\"";
         if (!trial.empty()) cmd += L" " + util::widen(trial);
+        // GGML_VK_...: se faltar memória na placa, o Vulkan usa a RAM. O llama-server herda daqui.
+        const std::pair<std::wstring, int> mine[] = {{L"GGML_VK_ALLOW_SYSMEM_FALLBACK=", 1}, {L"DFIPTV_LEGENDA_NIVEL=", p.level}, {L"DFIPTV_LEGENDA_ESPERA=", p.waitS}};
+        std::wstring env;
+        wchar_t* all = GetEnvironmentStringsW();
+        for (const wchar_t* e = all; e && *e; e += wcslen(e) + 1)
+            if (std::none_of(std::begin(mine), std::end(mine), [&](const auto& m) { return _wcsnicmp(e, m.first.c_str(), m.first.size()) == 0; })) env.append(e, wcslen(e) + 1);
+        if (all) FreeEnvironmentStringsW(all);
+        for (const auto& [name, value] : mine) env += name + std::to_wstring(value) + L'\0';
+        env += L'\0';
         PROCESS_INFORMATION pi{};
         const BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                                       CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                                       CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env.data(),
                                        std::filesystem::path(exe).parent_path().c_str(), &si.StartupInfo, &pi);
         DeleteProcThreadAttributeList(si.lpAttributeList);
         if (!ok) return nullptr;
@@ -132,6 +144,7 @@ public:
         m_wake.notify_all();
         m_worker.join();
         m_tasks.join();
+        if (m_soundSave) saveChoices();
     }
 
     void setEnabled(bool on) override {
@@ -141,11 +154,12 @@ public:
             if (on == m_enabled) return;
             m_enabled = on;
             m_error.clear();
-            m_crashes = 0;
+            m_crashes = m_level = 0;
             m_timeline.clear();
+            m_tinyFailed = false;   // já ao desligar: quem olha active antes de religar não troca os vídeos de lugar à toa
             if (on) {   // religar tenta de novo o que a pessoa escolheu
                 for (auto& c : m_choices) if (c.fallback == "subtitles.model.failed") c.fallback.clear();
-                m_llamaFailed = m_tinyFailed = false;
+                m_llamaFailed = false;
             }
             if (!on && m_helper) {   // ele demora a sair: até lá, religar não é queda, e o que ele disser não vale
                 m_helper->kill();
@@ -164,6 +178,20 @@ public:
         m_targetSent = false;
         m_timeline.clear();
     }
+
+    void setCaptureSound(const CaptureSound& wanted) override {
+        CaptureSound sound = wanted;
+        sound.volume = std::clamp(sound.volume, kCaptureVolumeMin, kCaptureVolumeMax);
+        {
+            std::lock_guard lock(m_mutex);
+            if (sound == m_sound) return;
+            m_sound = sound;
+            m_soundSent = false;
+            m_soundSave = Clock::now() + 700ms;   // só depois que a barra parar
+        }
+        m_wake.notify_all();
+    }
+    CaptureSound captureSound() const override { std::lock_guard lock(m_mutex); return m_sound; }
 
     Status status() const override {
         std::lock_guard lock(m_mutex);
@@ -195,7 +223,7 @@ public:
     Stats stats() const override {
         std::lock_guard lock(m_mutex);
         Stats s = m_stats;
-        s.behind = m_ready && Clock::now() - m_skipped < 10s;
+        s.behind = m_ready && !m_shared && Clock::now() - m_skipped < 10s;
         return s;
     }
 
@@ -234,7 +262,7 @@ public:
         std::lock_guard lock(m_mutex);
         Choice& c = m_choices[int(kind)];
         const bool asked = c.test == ModelStatus::Test::NeedsCompanion;
-        if (m_task || m_quit || path.empty() || (!asked && c.companion.empty())) return;
+        if (m_task || m_quit || path.empty() || (!asked && !takesCompanion())) return;
         if (!asked) c.testing = c.path;
         c.test = ModelStatus::Test::Testing;
         c.reason.clear();
@@ -250,6 +278,7 @@ public:
         s.reasonKey = c.reason;
         s.fallbackKey = c.fallback;
         s.companionHint = c.hint;
+        s.takesCompanion = kind == ModelKind::Speech && takesCompanion();
         if (c.path.empty() || !c.fallback.empty()) {
             s.name = kind == ModelKind::Speech ? "Nemotron 3.5 ASR Streaming 0.6B" : "Hy-MT3 1.8B";
             s.bytes = defaultBytes(kind);
@@ -258,9 +287,6 @@ public:
         s.name = c.file.name;
         s.bytes = c.file.bytes;
         s.companion = c.companion;
-        if (kind == ModelKind::Translate)
-            if (const auto w = c.file.languageWarning(m_target); !w.empty()) s.warningKeys.push_back(w);
-        if (c.slow) s.warningKeys.push_back("subtitles.model.warn_slow");
         return s;
     }
 
@@ -303,13 +329,14 @@ public:
         RuntimeStatus s = m_update;
         s.original = originalLlama();
         s.current = currentLlama();
-        s.speechToo = !m_choices[1].companion.empty() && m_choices[1].fallback.empty();
+        s.speechToo = speechOnLlama();
         return s;
     }
 
     TinyStatus tiny() const override {
         std::lock_guard lock(m_mutex);
         TinyStatus s = m_tiny;
+        s.active = s.inUse && !m_tinyFailed;
         for (const auto& f : m_tinyFiles) {
             const bool pack = !f.languages.empty(), here = m_tinyHere.count(f.id) > 0;
             if (pack) s.packs.push_back({f.id, f.languages, f.bytes, here});
@@ -395,11 +422,14 @@ public:
 private:
     bool wanted() const { return m_enabled && m_installed && m_error.empty() && !m_quit && !m_testing; }   // com m_mutex
 
+    // O modelo de fala escolhido roda no llama.cpp, e está valendo. Com m_mutex.
+    bool speechOnLlama() const { const Choice& c = m_choices[int(ModelKind::Speech)]; return !c.path.empty() && c.fallback.empty() && c.file.onLlama(); }
+    bool takesCompanion() const { return speechOnLlama() || (!m_choices[1].path.empty() && m_choices[1].fallback == "subtitles.model.companion_gone"); }
+
     // Um modelo que a pessoa apontou. Vazio = o padrão.
     struct Choice {
-        std::string        path, companion;   // companion: o mmproj, se o modelo precisa de um
+        std::string        path, companion;   // companion: o mmproj, se usa um
         ModelFile          file;               // `bytes` já com o mmproj
-        bool               slow = false;
         std::string        fallback;   // por que está valendo o padrão nesta vez
         ModelStatus::Test  test = ModelStatus::Test::None;
         std::string        testing, reason, hint;
@@ -425,22 +455,28 @@ private:
             m_choices[i].path = text(*it, "path");
             m_choices[i].companion = text(*it, "mmproj");
             m_choices[i].file.name = util::narrow(std::filesystem::path(util::widen(m_choices[i].path)).stem().wstring());
-            m_choices[i].slow = it->contains("slow") && (*it)["slow"].is_boolean() && (*it)["slow"].get<bool>();
         }
         if (const auto it = j.find("tiny"); it != j.end() && it->is_object()) {
             const std::string language = text(*it, "language");
             m_tiny.language = tinyPackOf(language).empty() ? "auto" : language;
             m_tiny.inUse = it->contains("inUse") && (*it)["inUse"].is_boolean() && (*it)["inUse"].get<bool>();
         }
+        if (const auto it = j.find("sound"); it != j.end() && it->is_object()) {
+            const auto volume = it->find("volume"), cut = it->find("cutBackground");
+            if (volume != it->end() && volume->is_number()) m_sound.volume = int(std::clamp(volume->get<double>(), double(kCaptureVolumeMin), double(kCaptureVolumeMax)));
+            if (cut != it->end() && cut->is_boolean()) m_sound.cutBackground = cut->get<bool>();
+        }
         m_llama = text(j, "llama");
         if (llamaNumber(m_llama) <= llamaNumber(originalLlama())) m_llama.clear();   // o app novo já trouxe uma igual ou mais nova
     }
     void saveChoices() {   // com m_mutex
+        m_soundSave.reset();
         if (m_paths.dataDir.empty()) return;
         nlohmann::json j = nlohmann::json::object();
-        for (const int i : {0, 1}) if (!m_choices[i].path.empty()) j[i ? "speech" : "translate"] = {{"path", m_choices[i].path}, {"slow", m_choices[i].slow}};
+        for (const int i : {0, 1}) if (!m_choices[i].path.empty()) j[i ? "speech" : "translate"] = {{"path", m_choices[i].path}};
         if (!m_choices[1].path.empty() && !m_choices[1].companion.empty()) j["speech"]["mmproj"] = m_choices[1].companion;
         if (m_tiny.inUse || m_tiny.language != "auto") j["tiny"] = {{"inUse", m_tiny.inUse}, {"language", m_tiny.language}};
+        if (m_sound != CaptureSound{}) j["sound"] = {{"volume", m_sound.volume}, {"cutBackground", m_sound.cutBackground}};
         if (!m_llama.empty()) j["llama"] = m_llama;
         const auto file = choicesFile();
         auto tmp = file;
@@ -461,7 +497,8 @@ private:
     std::string currentLlama() const { return m_llama.empty() || m_llamaFailed ? originalLlama() : m_llama; }   // com m_mutex
 
     // --- TinyASR ---------------------------------------------------------------------------
-    static constexpr int kTinyThreads = 1;
+    // Com 2, a legenda chega mais cedo; num processador pequeno, fariam falta aos vídeos.
+    const int kTinyThreads = std::thread::hardware_concurrency() < 4 ? 1 : 2;
     std::filesystem::path tinyFolder() const { return std::filesystem::path(util::widen(m_paths.dataDir)) / L"tinyasr"; }
     std::filesystem::path tinyFile(const std::string& id) const {
         if (id == kTinyZip) return tinyFolder() / L"1" / L"dfiptv-tinyasr.exe";
@@ -562,7 +599,7 @@ private:
                 if (!m_tinyHere.count(tinyPackOf(language))) language = "auto";
                 p.useTiny(tinyFolder(), language, tinyThreads());
             }
-            if (!passed(runTrial(p, "fala", true))) bad = "subtitles.tiny.failed";
+            if (!runTrial(p, "fala", true).empty()) bad = "subtitles.tiny.failed";
         }
         std::lock_guard lock(m_mutex);
         if (m_cancel || m_quit) return;
@@ -589,6 +626,8 @@ private:
         if (!t.path.empty() && t.fallback.empty()) p.translateModel = t.path;
         if (!s.path.empty() && s.fallback.empty()) { p.speechModel = s.path; p.companion = s.companion; }
         if (m_tiny.inUse && !m_tinyFailed) p.useTiny(tinyFolder(), m_tiny.language, tinyThreads());
+        p.level = m_level;
+        if (m_tinyFailed) p.waitS = 30;   // com o TinyASR, os vídeos usam a placa; ele falhou, e a tela leva alguns segundos para tirá-los de lá
         if (currentLlama() != originalLlama()) p.llamaServer = util::narrow((llamaFolder() / util::widen(m_llama)).wstring());
         return p;
     }
@@ -599,11 +638,11 @@ private:
         for (const int i : {0, 1}) {
             if (path[i].empty()) continue;
             auto file = ModelFile::read(util::widen(path[i]));
-            const bool fits = file.unfit(ModelKind(i)).empty();
-            bool heard = true;   // o mmproj ainda está lá e é dele
-            if (i && fits && file.chunkSpeech()) {
+            const bool fits = file.unfit().empty();
+            bool heard = true;   // o mmproj ainda está lá
+            if (i && fits && file.onLlama() && !companion.empty()) {
                 const auto mmproj = ModelFile::read(util::widen(companion));
-                heard = file.matches(mmproj);
+                heard = !*mmproj.problem;
                 file.bytes += mmproj.bytes;
             }
             std::lock_guard lock(m_mutex);
@@ -621,7 +660,7 @@ private:
     // Não abriu com o que a pessoa escolheu: nesta vez, vale o padrão. false = o padrão não ajudaria. Com m_mutex.
     bool useDefaults(const std::string& key, const std::string& detail) {
         if (key == "subtitles.error.gpu") return false;   // sem placa, nada abre
-        // Falta de memória não é defeito do que foi escolhido: só adianta trocar um modelo por outro menor.
+        // Nem na RAM coube. Não é defeito do que foi escolhido: só adianta trocar um modelo por outro menor.
         const bool memory = key == "subtitles.error.memory";
         const bool speech = detail.rfind("fala", 0) == 0, translation = detail.rfind("servidor", 0) == 0;
         bool any = false;
@@ -639,6 +678,7 @@ private:
             m_llamaFailed = any = true;
             failUpdate("subtitles.update.test");
         }
+        if (any) m_level = 0;
         return any;
     }
     void failUpdate(const std::string& key) {   // com m_mutex
@@ -649,7 +689,7 @@ private:
     // Reabre com o que vale agora. Com m_mutex.
     void restart() {
         m_error.clear();
-        m_crashes = 0;
+        m_crashes = m_level = 0;
         if (m_helper) {
             m_helper->kill();
             m_stopped = true;
@@ -677,7 +717,12 @@ private:
             std::function<void()> task;
             {
                 std::unique_lock lock(m_mutex);
-                m_wake.wait(lock, [&] { return m_quit || m_task; });
+                while (!m_quit && !m_task) {
+                    const auto save = m_soundSave;   // cópia: outra thread pode mudá-lo durante a espera
+                    if (!save) m_wake.wait(lock);
+                    else if (Clock::now() >= *save) saveChoices();
+                    else m_wake.wait_until(lock, *save);
+                }
                 if (m_quit) return;
                 task = m_task;
             }
@@ -688,9 +733,16 @@ private:
     }
 
     // Abre tudo como na hora de usar, com `p`, e faz o teste curto. A legenda para enquanto isso:
-    // os dois juntos não cabem na placa. "" ou aviso = passou; senão, uma chave de kModelReasons.
+    // os dois juntos não cabem na placa. "" = passou; senão, uma chave de kModelReasons.
     // `alongside`: este teste não usa a placa, e a legenda continua.
-    std::string runTrial(const Files& p, const std::string& what, bool alongside = false) {
+    std::string runTrial(Files p, const std::string& what, bool alongside = false) {
+        for (;; ++p.level) {   // faltar memória na placa não reprova: tenta de novo, com mais na RAM
+            bool memory = false;
+            const std::string result = runTrialOnce(p, what, alongside, memory);
+            if (!memory || p.level >= 2) return result;
+        }
+    }
+    std::string runTrialOnce(const Files& p, const std::string& what, bool alongside, bool& memory) {
         std::shared_ptr<Helper> helper;
         {
             std::unique_lock lock(m_mutex);
@@ -703,18 +755,22 @@ private:
             if (!helper) return "subtitles.model.unsupported";
             m_trial = helper;
         }
-        std::atomic<bool> done = false;
+        std::atomic<bool> done = false, slow = false;
         std::thread watchdog([&] {   // a primeira vez de cada versão prepara a placa e pode levar minutos
             std::unique_lock lock(m_mutex);
-            if (!m_wake.wait_for(lock, 240s, [&] { return done || m_cancel || m_quit; })) helper->kill();
+            const auto began = Clock::now();
+            while (!m_wake.wait_for(lock, 1s, [&] { return done || m_cancel || m_quit; }))
+                if (Clock::now() - began > (slow ? 900s : 240s)) { helper->kill(); break; }
         });
-        std::string result = "subtitles.model.no_answer", detail = "o processo parou";
+        std::string result = "subtitles.model.unsupported", detail = "o processo parou";
         for (Message m; helper->read(m);) {
             if (m.type == Msg::Tested) { result = m.text(); detail.clear(); break; }
+            if (m.type == Msg::Mode) { slow = m.get<bool>() || slow; LOG_I("Legenda, teste: " + m.text()); continue; }
             if (m.type != Msg::Fail) continue;
             const std::string key = m.text();
             detail = m.text();
-            result = key == "subtitles.error.memory" || key == "subtitles.error.gpu" ? "subtitles.model.memory" : key == "subtitles.error.crashed" ? "subtitles.model.no_answer" : "subtitles.model.unsupported";
+            memory = key == "subtitles.error.memory";
+            result = key == "subtitles.model.no_audio" ? key : "subtitles.model.unsupported";
             break;
         }
         { std::lock_guard lock(m_mutex); done = true; }
@@ -727,52 +783,56 @@ private:
         if (!result.empty() && !m_cancel) LOG_W("Legenda, teste: " + result + (detail.empty() ? "" : " (" + detail + ")"));
         return result;
     }
-    static bool passed(const std::string& result) { return result.empty() || result == "subtitles.model.warn_slow"; }
 
-    // `companion`: o mmproj que a pessoa apontou; "" = procurar na pasta do modelo.
+    // Fica à espera de um mmproj; o que estava em uso continua.
+    void askCompanion(const std::filesystem::path& model, const std::string& reason) {
+        std::lock_guard lock(m_mutex);
+        if (m_cancel || m_quit) return;
+        Choice& c = m_choices[int(ModelKind::Speech)];
+        c.test = ModelStatus::Test::NeedsCompanion;
+        c.reason = reason;
+        c.hint = "mmproj-" + util::narrow(model.filename().wstring());
+    }
+
+    // `companion`: o mmproj que a pessoa apontou; "" = procurar na pasta do modelo. Sem nenhum, ele
+    // abre assim mesmo: há os que ouvem sozinhos.
     void testModel(ModelKind kind, const std::string& path, std::string companion = {}) {
         const std::filesystem::path where = util::widen(path);
         auto file = ModelFile::read(where);
-        std::string result = file.unfit(kind);
-        if (result.empty() && kind == ModelKind::Speech && file.chunkSpeech()) {
-            const bool wrong = !companion.empty() && !file.matches(ModelFile::read(util::widen(companion)));
+        std::string result = file.unfit();
+        if (kind == ModelKind::Translate || !file.onLlama()) companion.clear();
+        else if (result.empty()) {
+            // O que a pessoa apontou não é comparado com o modelo: quem diz se combinam é o llama.cpp.
+            if (!companion.empty() && *ModelFile::read(util::widen(companion)).problem) return askCompanion(where, "subtitles.model.companion_wrong");
             if (companion.empty()) companion = util::narrow(file.findCompanion(where).wstring());
-            if (wrong || companion.empty()) {
-                std::lock_guard lock(m_mutex);
-                if (m_cancel || m_quit) return;
-                Choice& c = m_choices[int(kind)];
-                c.test = ModelStatus::Test::NeedsCompanion;
-                c.reason = wrong ? "subtitles.model.companion_wrong" : "";
-                c.hint = "mmproj-" + util::narrow(where.filename().wstring());
-                return;
-            }
             std::error_code ec;
-            file.bytes += std::filesystem::file_size(util::widen(companion), ec);
+            if (!companion.empty()) file.bytes += std::filesystem::file_size(util::widen(companion), ec);
         }
         if (result.empty()) {
             checkChoices();
             Files p;
-            std::string what = "fala";
+            const std::string what = kind == ModelKind::Speech ? "abre-fala" : "abre";   // só abrir e responder sem erro
             {
                 std::lock_guard lock(m_mutex);
                 p = pathsNow();
                 (kind == ModelKind::Speech ? p.speechModel : p.translateModel) = path;
                 if (kind == ModelKind::Speech) p.companion = companion;
-                if (kind == ModelKind::Translate) what = m_target;
             }
             result = runTrial(p, what);
+            // Abriu, mas não ouve sozinho: não é recusa, só falta o mmproj.
+            if (result == "subtitles.model.no_audio" && companion.empty()) return askCompanion(where, {});
         }
         if (file.name.empty()) file.name = util::narrow(std::filesystem::path(util::widen(path)).stem().wstring());
         std::lock_guard lock(m_mutex);
         if (m_cancel || m_quit) return;
         Choice& c = m_choices[int(kind)];
-        if (!passed(result)) {
+        if (!result.empty()) {
             c.test = ModelStatus::Test::Rejected;
             c.reason = result;
             c.hint.clear();
             return;
         }
-        c = {path, companion, std::move(file), !result.empty(), {}, ModelStatus::Test::Accepted, path, {}, {}};
+        c = {path, companion, std::move(file), {}, ModelStatus::Test::Accepted, path, {}, {}};
         if (kind == ModelKind::Speech) m_tiny.inUse = false;
         m_error.clear();
         saveChoices();
@@ -791,16 +851,20 @@ private:
             checkChoices();
             Files p;
             std::string target;
+            bool hears = false;
             {
                 std::lock_guard lock(m_mutex);
+                hears = speechOnLlama();
                 if (!m_cancel) m_update.step = RuntimeStatus::Step::Testing;
                 p = pathsNow();
-                target = m_target;
+                // Um modelo da pessoa só precisa abrir: se ele responde mal, a culpa não é da versão nova.
+                const Choice& own = m_choices[int(ModelKind::Translate)];
+                target = !own.path.empty() && own.fallback.empty() ? "abre" : m_target;
             }
             p.llamaServer = util::narrow(dir.wstring());
             std::string result = m_cancel ? std::string() : runTrial(p, target);
-            if (passed(result) && !p.companion.empty() && !p.tiny() && !m_cancel) result = runTrial(p, "fala");   // ela também vai ouvir
-            if (!passed(result)) bad = result == "subtitles.model.memory" ? "subtitles.update.memory" : "subtitles.update.test";
+            if (result.empty() && hears && !p.tiny() && !m_cancel) result = runTrial(p, "abre-fala");   // ela também vai ouvir, com o modelo da pessoa
+            if (!result.empty()) bad = "subtitles.update.test";
         }
         std::string keep;
         {
@@ -846,13 +910,14 @@ private:
             m_droppedPhrases = 0;
             m_skipped = {};
             m_ready = false;
-            m_targetSent = false;
+            m_targetSent = m_soundSent = false;
             m_alive = began;
             m_phraseBase = m_phraseTop;   // os números do processo novo recomeçam; os da tela, não
             if (!wanted()) return;
             m_helper = helper;
             m_stopped = false;
-            m_byPhrase = !paths.companion.empty();
+            m_byPhrase = paths.tiny();
+            m_shared = false;
         }
         bool gone = false;   // com m_mutex
         std::thread reader([&] {
@@ -866,17 +931,20 @@ private:
             blocks.clear();
             m_audio.read(blocks, 100ms);   // durante a preparação, só para não juntar som velho
             std::string target;
+            std::optional<CaptureSound> sound;
             bool ready;
             {
                 std::lock_guard lock(m_mutex);
                 if (gone || m_stopped || !wanted()) break;
                 const auto quiet = Clock::now() - m_alive;
-                if (quiet > (m_ready ? 20s : 240s)) { m_failed = {"subtitles.error.crashed", "sem resposta"}; break; }
+                if (quiet > (m_shared ? (m_ready ? 200s : 900s) : (m_ready ? 20s : 240s))) { m_failed = {"subtitles.error.crashed", "sem resposta"}; break; }
                 ready = m_ready;
                 if (ready && !m_targetSent) { target = m_target; m_targetSent = true; }
+                if (ready && !m_soundSent) { sound = m_sound; m_soundSent = true; }
             }
             if (!ready) continue;
             bool ok = target.empty() || helper->send(Packer(Msg::Target).put(target));
+            if (sound) ok = ok && helper->send(Packer(Msg::Sound).put(sound->volume).put(sound->cutBackground));
             for (const auto& b : blocks)
                 ok = ok && helper->send(Packer(Msg::Audio).put(b.source).put(b.pts).put(b.rate).put(b.restart).put(b.mono));
             if (!ok) break;
@@ -889,11 +957,16 @@ private:
             if (wanted() && !m_stopped) {   // ninguém desligou: foi o processo que parou
                 const bool was = std::exchange(m_ready, false);
                 m_timeline.clear();
+                // Faltou memória na placa: abre de novo com mais na RAM. Em uso, só uma vez, para não ficar em laço.
+                if (m_failed.first == "subtitles.error.memory" && m_level < (was ? 1 : 2)) {
+                    ++m_level;
+                    LOG_W("Legenda: faltou memoria na placa (" + m_failed.second + "); abrindo de novo, com mais na RAM");
+                }
                 // Uma queda isolada depois de funcionar: tenta mais uma vez, sem incomodar.
-                if (m_failed.first.empty() && was && Clock::now() - began > 60s && !m_crashes++) LOG_W("Legenda: o processo parou; abrindo de novo");
+                else if (m_failed.first.empty() && was && Clock::now() - began > 60s && !m_crashes++) LOG_W("Legenda: o processo parou; abrindo de novo");
                 // Se a escolha é da pessoa, o padrão assume.
                 else if (useDefaults(m_failed.first, m_failed.second)) LOG_W("Legenda: o escolhido nao abriu (" + m_failed.first + ", " + m_failed.second + "); usando o padrao");
-                else if (m_failed.first == "subtitles.model.unsupported") fail("subtitles.error.memory", m_failed.second);
+                else if (m_failed.first == "subtitles.model.unsupported") fail("subtitles.error.start", m_failed.second);
                 else if (!m_failed.first.empty()) fail(m_failed.first, m_failed.second);
                 else fail("subtitles.error.crashed", "o processo parou");
             }
@@ -910,7 +983,7 @@ private:
         m_alive = Clock::now();
         switch (m.type) {
         case Msg::Ready:
-            if (m.get<uint32_t>() == kProtocol) m_ready = true;
+            if (m.get<uint32_t>() == kProtocol) { m_byPhrase |= m.get<bool>(); m_ready = true; }
             else m_failed = {"subtitles.error.start", "versao do auxiliar"};
             break;
         case Msg::Fail:
@@ -925,6 +998,10 @@ private:
             m_droppedPhrases = phrases;
             break;
         }
+        case Msg::Mode:
+            m_shared = m.get<bool>() || m_shared;
+            LOG_I("Legenda: " + m.text());
+            break;
         case Msg::Phrase: {
             PhraseUpdate u = unpackPhrase(m);
             const unsigned source = m_audio.source();
@@ -932,8 +1009,9 @@ private:
             if (!m.ok || u.source != source || u.target != m_target || u.marks.empty()) break;   // do canal ou do idioma anterior
             const int late = int((m_audio.now() - u.marks.back().pts) / 1000);
             (u.translated ? m_stats.translateMs : m_stats.partialMs) = late;
-            // A placa não deu conta: melhor pular para a fala atual. O modelo de trechos já escreve mais tarde.
-            if (late > (m_byPhrase ? 8000 : u.final ? 5000 : 3000)) {
+            // A placa não deu conta: melhor pular para a fala atual. O modelo de trechos já escreve mais tarde,
+            // e com um deles na RAM é atrasada ou nenhuma.
+            if (late > (m_shared ? 20000 : m_byPhrase ? 8000 : u.final ? 5000 : 3000)) {
                 m_skipped = Clock::now();
                 break;
             }
@@ -966,14 +1044,18 @@ private:
     bool                    m_quit = false, m_enabled = false, m_installed = false;
     std::string             m_target = "pt", m_error;
     std::shared_ptr<Helper> m_helper;
-    bool                    m_ready = false, m_targetSent = false;
+    bool                    m_ready = false, m_targetSent = false, m_soundSent = false;
+    CaptureSound            m_sound;
+    std::optional<Clock::time_point> m_soundSave;   // quando guardar o som de captação, se mudou
     int                     m_crashes = 0;
+    int                     m_level = 0;         // Files::level, depois de faltar memória na placa
+    bool                    m_shared = false;    // o processo atual tem algum modelo na RAM: tudo demora mais
     Clock::time_point       m_alive;
     std::pair<std::string, std::string> m_failed;   // chave, detalhe técnico
     uint64_t                m_phraseBase = 0, m_phraseTop = 0;
     Stats                   m_stats;
     uint64_t                m_droppedPhrases = 0;
-    bool                    m_byPhrase = false;   // quem ouve é um modelo de trechos (com mmproj)
+    bool                    m_byPhrase = false;   // quem ouve é o TinyASR ou um modelo que transcreve trechos
     Clock::time_point       m_skipped;   // a última vez que alguma fala ficou de fora
     mutable unsigned        m_source = 0;
     mutable Timeline        m_timeline;

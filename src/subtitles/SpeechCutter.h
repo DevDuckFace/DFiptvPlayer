@@ -35,11 +35,15 @@ public:
     SpeechCutter() = default;
     explicit SpeechCutter(Limits l) : m_l(l) {}
 
-    void push(const float* samples, size_t n) {
+    // `loose`: o mesmo som sem o limitador, quando ele foi tratado (CaptureFilter.h); é nele que se
+    // procuram as pausas.
+    void push(const float* samples, size_t n, const float* loose = nullptr) {
         m_audio.insert(m_audio.end(), samples, samples + n);
+        m_heard.insert(m_heard.end(), loose ? loose : samples, (loose ? loose : samples) + n);
+        m_treated = loose != nullptr;
         while ((m_level.size() + 1) * kFrame <= m_audio.size()) {
             double sum = 0;
-            for (size_t i = m_level.size() * kFrame, e = i + kFrame; i < e; ++i) sum += double(m_audio[i]) * m_audio[i];
+            for (size_t i = m_level.size() * kFrame, e = i + kFrame; i < e; ++i) sum += double(m_heard[i]) * m_heard[i];
             hear(float(std::sqrt(sum / kFrame)));
         }
     }
@@ -83,6 +87,11 @@ private:
         m_level.push_back(level);
         // O chão acompanha o que há de mais baixo: desce na hora e sobe devagar (dobra em uns 7 s).
         m_floor = m_floor < 0 ? std::min(level, .01f) : level < m_floor ? level : std::max(m_floor, 1e-5f) * 1.002f;
+        // Com o volume aumentado, um chiado que vem depois do silêncio passaria por fala até o chão subir.
+        // O mais baixo dos últimos 2,5 a 5 s já é chão: na fala, há sempre um instante baixo.
+        m_low = std::min(m_low, level);
+        if (m_treated) m_floor = std::max(m_floor, std::min(m_low, m_lowBefore));
+        if (++m_lowFrames == 125) { m_lowBefore = m_low; m_low = 1e9f; m_lowFrames = 0; }
         const bool loud = level > std::max(m_floor * 3.f, .0025f);
         m_quiet = loud ? 0 : m_quiet + 1;
         m_freshLoud += loud;
@@ -104,17 +113,19 @@ private:
     void drop(size_t samples) {
         samples = std::min(samples, m_audio.size());
         m_audio.erase(m_audio.begin(), m_audio.begin() + ptrdiff_t(samples));
+        m_heard.erase(m_heard.begin(), m_heard.begin() + ptrdiff_t(samples));
         m_level.erase(m_level.begin(), m_level.begin() + ptrdiff_t(std::min(samples / kFrame, m_level.size())));
         m_start += int64_t(samples);
     }
 
     Limits             m_l;
-    std::vector<float> m_audio, m_level;
+    std::vector<float> m_audio, m_heard, m_level;   // m_heard: igual a m_audio, ou sem o limitador
     int64_t            m_start = 0;
     size_t             m_sent = 0;
-    float              m_floor = -1;
+    float              m_floor = -1, m_low = 1e9f, m_lowBefore = 0;
+    int                m_lowFrames = 0;
     int                m_quiet = 0, m_loud = 0, m_freshLoud = 0;   // em quadros; o último, desde o que foi mandado
-    bool               m_speaking = false;
+    bool               m_speaking = false, m_treated = false;
 };
 
 // "language Portuguese<asr_text>Boa noite" -> idioma e texto. Sem a marca, é tudo texto.

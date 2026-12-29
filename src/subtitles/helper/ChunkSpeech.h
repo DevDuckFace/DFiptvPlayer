@@ -1,69 +1,57 @@
 #pragma once
-// Fala com um modelo que só transcreve trechos prontos (Qwen3-ASR), no llama-server oficial. Por
-// fora é igual ao Speech.h: entra som, saem respostas em que o texto só cresce até o `final`.
+// Fala com um modelo que só transcreve trechos prontos, no llama-server oficial: o Qwen3-ASR, que
+// tem formato próprio e informa o idioma, ou qualquer outro que ouça, com mmproj ou sozinho, a quem se
+// pede a transcrição por escrito. Por fora é igual ao Speech.h: entra som, saem respostas em que o texto só
+// cresce até o `final`.
 
 #include "../Phrases.h"
-#include "../SpeechCutter.h"
-#include "Server.h"
+#include "../Language.h"
+#include "../ModelFile.h"
+#include "Dialogue.h"
+#include "PieceEar.h"
 
 namespace dfiptv::subtitles {
 
-class ChunkSpeech : public Ear {
+class ChunkSpeech : public PieceEar {
 public:
     struct Rules {
-        int stepMs = 640;
         int hold = 2;          // as últimas palavras ainda podem mudar, e esperam
         int doubt = 6;         // palavras que ele escreve de novo a cada vez; as anteriores são o começo da resposta
-        int trustMs = 2000;    // com menos som que isso, nem o idioma é certo
     };
     ChunkSpeech(const std::wstring& serverDir, const std::wstring& model, const std::wstring& mmproj, Rules rules = {})
-        : m_server(serverDir, model, mmproj), m_rules(rules) {
+        : m_marked(ownFormat(model)), m_server(serverDir, model, mmproj, m_marked ? 1024 : 2048, true), m_rules(rules) {   // outros mmproj gastam mais tokens com o som
         const auto props = m_server.ask("/props", nullptr, never);
         m_mark = props.is_object() ? props.value("media_marker", "") : "";
-        if (m_mark.empty()) throw Failure("subtitles.model.unsupported", "fala, servidor: o modelo nao ouve");
+        const auto senses = props.is_object() ? props.value("modalities", nlohmann::json::object()) : nlohmann::json::object();
+        if (m_mark.empty() || (senses.is_object() && !senses.value("audio", !mmproj.empty()))) throw Failure("subtitles.model.no_audio", "fala, servidor: o modelo nao ouve");
+        if (m_marked) m_talk = {"<|im_start|>system\n<|im_end|>\n<|im_start|>user\n", "<|im_end|>\n<|im_start|>assistant\n", false};
+        else {   // o som entra depois do texto, como o Google pede para o Gemma
+            const std::string place = "SOUND0GOES0HERE";
+            m_talk = Dialogue::ask(m_server, "Transcribe the following speech segment in its original language. Only output the transcription, with no newlines.\n" + place, place);
+        }
         for (const int seconds : {2, 11})   // aquece a placa
             transcribe(std::vector<float>(size_t(seconds) * SpeechCutter::kRate).data(), size_t(seconds) * SpeechCutter::kRate, {});
     }
 
-    bool isOpen() const override { return m_open; }
-    void open(const std::string&) override { close(); m_open = true; }   // ele descobre o idioma a cada frase
-    void close() override {
-        SpeechCutter::Limits l;
-        l.stepMs = m_rules.stepMs;
-        m_cutter = SpeechCutter(l);
-        m_begun.clear();
-        m_open = false;
-    }
-    void push(const float* samples, size_t count) override { m_cutter.push(samples, count); }
-    bool next(Heard& out) override {
-        SpeechCutter::Piece p;
-        if (!m_cutter.next(p)) return false;
-        const auto began = std::chrono::steady_clock::now();
-        const int length = int(p.end * 1000 / SpeechCutter::kRate);
-        const std::string raw = transcribe(m_cutter.audio().data(), p.end, m_begun);
+    bool tellsLanguage() const override { return m_marked; }
+
+private:
+    void hear(const float* audio, const SpeechCutter::Piece& p, int lengthMs, Heard& out) override {
+        const std::string raw = transcribe(audio, p.end, m_begun);
         const AsrAnswer all = AsrAnswer::read(raw);
-        out = {};
-        out.final = p.final;
-        out.nowMs = (m_cutter.start() + int64_t(p.end)) * 1000 / SpeechCutter::kRate;
-        out.language = codeOf(all.language);
-        if (p.final) {
-            out.text = all.text;
-            m_cutter.done(p);
-            m_begun.clear();
-        } else if (length >= m_rules.trustMs) {
+        out.language = m_marked ? codeOf(all.language) : "";
+        if (p.final) out.text = m_marked ? all.text : plainSpeech(raw, true);
+        else if (lengthMs >= kTrustMs) {
             out.text = AsrAnswer::read(sure(raw, p.breath ? 0 : m_rules.hold, false)).text;
             const std::string begun = sure(raw, m_rules.doubt, true);
             if (begun.size() > m_begun.size()) m_begun = begun;
         }
-        m_costMs = int(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count());
-        m_cutter.setStep(std::max(m_rules.stepMs, m_costMs * 3 / 2));   // placa ocupada: passos maiores, sem fila
-        return true;
     }
-    bool byPhrase() const override { return true; }
-    double share(double) const override { return m_costMs / 2500.; }   // até 1 s por resposta está bom; 2 s já é demais
+    void forget() override { m_begun.clear(); }
 
-private:
     static bool never() { return false; }
+    // O formato do Qwen3-ASR ("language X<asr_text>...") está no modelo de conversa do arquivo.
+    static bool ownFormat(const std::wstring& model) { return ModelFile::read(model).asrText; }
     static std::string codeOf(const std::string& name) {
         static const std::map<std::string, const char*> kCodes = {
             {"Chinese", "zh"}, {"English", "en"}, {"Cantonese", "zh"}, {"Arabic", "ar"}, {"German", "de"}, {"French", "fr"}, {"Spanish", "es"},
@@ -77,10 +65,10 @@ private:
 
     // A resposta sem as últimas `hold` palavras. `whole`: só termina onde não parte um token, porque
     // o modelo vai continuar dali: antes de um espaço ou depois da pontuação chinesa.
-    static std::string sure(const std::string& raw, int hold, bool whole) {
-        const size_t head = raw.find("<asr_text>");
+    std::string sure(const std::string& raw, int hold, bool whole) const {
+        const size_t head = m_marked ? raw.find("<asr_text>") : 0;
         if (head == std::string::npos) return {};
-        const size_t from = head + 10;
+        const size_t from = m_marked ? head + 10 : 0;
         const std::string_view text = std::string_view(raw).substr(from);
         std::vector<std::pair<size_t, bool>> ends;   // onde cada palavra termina
         char32_t last = 0;
@@ -110,11 +98,17 @@ private:
         const uint32_t riff = uint32_t(wav.size() - 8);
         for (int i = 0; i < 4; ++i) wav[size_t(4 + i)] = char(riff >> (8 * i));
         bool finished = false;
-        const nlohmann::json prompt = {{"prompt_string", "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n" + m_mark + "<|im_end|>\n<|im_start|>assistant\n" + firm},
-                                       {"multimodal_data", {base64(wav)}}};
-        // Ninguém fala mais que uns 12 tokens por segundo: passar disso é o modelo se repetindo.
-        const std::string out = m_server.complete(prompt, 24 + int(n / (SpeechCutter::kRate / 12)), {}, never, finished);
-        return finished ? firm + out : firm;
+        const std::string sound = base64(wav);
+        // Ninguém fala mais que uns 12 tokens por segundo: passar disso é o modelo se repetindo. Os que
+        // não foram feitos só para transcrever podem gastar mais, em idiomas que conhecem pouco.
+        const int limit = 24 + int(n / (SpeechCutter::kRate / (m_marked ? 12 : 25)));
+        for (;;) {
+            const nlohmann::json prompt = {{"prompt_string", m_talk.before + m_mark + m_talk.after + firm}, {"multimodal_data", {sound}}};
+            const std::string out = m_server.complete(prompt, limit + (m_talk.stubborn() ? 512 : 0), {}, never, finished);
+            if (!m_marked && m_talk.silence(out)) continue;
+            if (!finished) return firm;
+            return m_marked ? firm + out : plainSpeech(joined(firm, withoutThinking(out)), false);
+        }
     }
     static std::string base64(const std::string& in) {
         static constexpr char k[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -128,13 +122,12 @@ private:
         return out;
     }
 
+    bool         m_marked;   // Qwen3-ASR
     Server       m_server;
     Rules        m_rules;
-    std::string  m_mark;
-    SpeechCutter m_cutter;
-    std::string  m_begun;   // o começo já certo da frase, com o idioma e a marca, como o modelo escreve
-    int          m_costMs = 0;
-    bool         m_open = false;
+    std::string  m_mark;     // onde entra o som
+    Dialogue     m_talk;
+    std::string  m_begun;   // o começo já certo da frase, como o modelo escreve (no Qwen3-ASR, com o idioma e a marca)
 };
 
 } // namespace dfiptv::subtitles

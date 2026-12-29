@@ -1,8 +1,8 @@
 #pragma once
 // A tradução, com qualquer modelo que o llama-server abra. O pedido usa o formato de conversa
-// que vem dentro do próprio arquivo.
+// que vem dentro do próprio arquivo ou, sem ele, o que o llama-server usa por conta própria.
 
-#include "Server.h"
+#include "Dialogue.h"
 
 namespace dfiptv::subtitles {
 
@@ -18,8 +18,8 @@ public:
     // `begun`: começo da tradução que já está na tela; a resposta continua dele, e o inclui.
     // "" = cancelada ou resposta sem sentido.
     std::string translate(const std::string& text, const std::string& target, const std::string& begun, const Server::Cancelled& cancelled) {
-        const auto& [before, after] = around(target);
-        if (before.empty() && after.empty()) return {};
+        Dialogue* const talk = around(target);
+        if (!talk) return {};
         // As marcas de conversa são tokens especiais; o texto falado nunca pode virar uma.
         std::string plain;
         for (const char c : text) { plain += c; if (c == '<') plain += ' '; }
@@ -27,8 +27,11 @@ public:
         const int limit = 24 + int(text.size());   // um token tem uns 3 bytes ou mais: dá três vezes a fala
         for (;;) {
             bool finished = false;
-            const std::string out = clean(begun + m_server.complete(before + plain + after + begun, limit, stop, cancelled, finished));
-            if (!finished) return {};   // cancelada, ou está se repetindo
+            const std::string raw = m_server.complete(talk->before + plain + talk->after + begun, limit + (talk->stubborn() ? 512 : 0), stop, cancelled, finished);
+            if (cancelled()) return {};
+            if (talk->silence(raw)) continue;
+            const std::string out = clean(begun + withoutThinking(raw));
+            if (!finished) return {};   // está se repetindo
             if (!out.empty() || stop.size() == 1) return out;
             stop.pop_back();   // há modelos que pulam uma linha antes de responder
         }
@@ -37,22 +40,18 @@ public:
 private:
     static bool never() { return false; }
 
-    // O que o formato do modelo põe antes e depois do texto, para cada idioma.
-    const std::pair<std::string, std::string>& around(const std::string& target) {
+    // O que vai antes e depois do texto, para cada idioma; nulo = não é um dos nossos.
+    Dialogue* around(const std::string& target) {
         static const std::map<std::string, const char*> kNames = {
             {"pt", "Portuguese"}, {"en", "English"}, {"es", "Spanish"}, {"fr", "French"}, {"de", "German"},
             {"it", "Italian"}, {"tr", "Turkish"}, {"ru", "Russian"}, {"zh", "Chinese"}};
-        auto& found = m_around[target];
         const auto name = kNames.find(target);
-        if (!found.first.empty() || name == kNames.end()) return found;
+        if (name == kNames.end()) return nullptr;
+        if (const auto known = m_around.find(target); known != m_around.end()) return &known->second;
         const std::string mark = "TEXT0TO0TRANSLATE";
         const std::string content = m_bare ? mark : std::string("Translate the following text into ") + name->second
             + ". Note that you should only output the translated result without any additional explanation:\n\n" + mark;
-        const auto r = m_server.ask("/apply-template", {{"messages", {{{"role", "user"}, {"content", content}}}},
-            {"chat_template_kwargs", {{"target_lang", target == "zh" ? "zh-hans" : target}, {"enable_thinking", false}}}}, never);
-        const std::string all = r.is_object() ? r.value("prompt", "") : "";
-        if (const size_t at = all.find(mark); at != std::string::npos) found = {all.substr(0, at), all.substr(at + mark.size())};
-        return found;
+        return &(m_around[target] = Dialogue::ask(m_server, content, mark, {{"target_lang", target == "zh" ? "zh-hans" : target}}));
     }
 
     static std::string clean(std::string s) {
@@ -65,7 +64,7 @@ private:
 
     Server m_server;
     bool   m_bare = false;
-    std::map<std::string, std::pair<std::string, std::string>> m_around;
+    std::map<std::string, Dialogue> m_around;
 };
 
 } // namespace dfiptv::subtitles

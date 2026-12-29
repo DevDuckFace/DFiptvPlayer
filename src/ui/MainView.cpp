@@ -752,19 +752,40 @@ bool MainView::subtitlesMissing() const {
 
 bool MainView::subtitlesOn() const { return m_settings.subtitles && !subtitlesMissing(); }
 
-// A tradução precisa da placa de vídeo: com as legendas ligadas, os vídeos ficam no processador.
-// A escolha da Config não muda e volta a valer quando elas são desligadas.
-void MainView::updateDecoder() {
-    using player::MultiPlayer;
-    if (ImGui::GetTime() < m_decoderAt) return;
-    m_player->setDecoder(m_settings.decoder == 1 || subtitlesOn() ? MultiPlayer::Decoder::Cpu : MultiPlayer::Decoder::Gpu);
+// Os modelos de fala da placa de vídeo precisam dela livre: com eles, os vídeos ficam no processador.
+// O TinyASR ouve no processador, e vale a escolha da Config; se ele falhar, o padrão assume (active).
+bool MainView::videosOnCpu() const {
+    return m_settings.decoder == 1 || (subtitlesOn() && !m_subtitles->tiny().active);
+}
+
+// A troca reabre os canais: cliques seguidos esperam a última escolha, e o aviso só aparece com a troca feita.
+void MainView::updateDecoder(bool byHand) {
+    using Decoder = player::MultiPlayer::Decoder;
+    const bool cpu = videosOnCpu(), subs = subtitlesOn();
+    const Decoder decoder = cpu ? Decoder::Cpu : Decoder::Gpu;
+    if (m_player->decoder() != decoder && !byHand) {
+        if (m_decoderAt < 0.0) m_decoderAt = ImGui::GetTime() + 0.5;
+        if (ImGui::GetTime() < m_decoderAt) return;
+        const bool toggled = subs != m_decoderSubs;
+        m_notice = cpu ? (toggled ? Notice::ToCpu : Notice::ModelCpu) : (toggled ? Notice::ToGpu : Notice::ModelGpu);
+        m_noticeUntil = 0.0;
+    }
+    m_player->setDecoder(decoder);
+    m_decoderAt = -1.0;
+    m_decoderSubs = subs;
 }
 
 const char* MainView::decoderNotice() {
     if (m_notice == Notice::None) return "";
-    if (m_noticeUntil == 0.0) m_noticeUntil = ImGui::GetTime() + (m_notice == Notice::ToCpu ? 6.0 : 3.0);
+    if (m_noticeUntil == 0.0) m_noticeUntil = ImGui::GetTime() + (m_notice == Notice::ToGpu ? 3.0 : 6.0);
     if (ImGui::GetTime() >= m_noticeUntil) m_notice = Notice::None;
-    return m_notice == Notice::ToCpu ? tr("subs.video_cpu") : m_notice == Notice::ToGpu ? tr("subs.video_gpu") : "";
+    switch (m_notice) {
+        case Notice::ToCpu:    return tr("subs.video_cpu");
+        case Notice::ToGpu:    return tr("subs.video_gpu");
+        case Notice::ModelCpu: return tr("subs.model_cpu");
+        case Notice::ModelGpu: return tr("subs.model_gpu");
+        default:               return "";
+    }
 }
 
 // Conta ao motor o que mudou e atualiza o texto da tela. Sem canais, o motor descansa.
@@ -778,8 +799,9 @@ void MainView::syncSubtitles(const std::vector<Status>& status) {
     }
     // O serviço lê o som do canal selecionado e percebe a troca sozinho.
     // Liga junto com a troca dos vídeos para o processador: esperar a placa ficar livre, com muitos
-    // canais, atrasaria a legenda em meio minuto. A pausa é só a dos cliques seguidos (setSubtitles).
-    const bool waiting = !id.empty() && !m_subtitles->enabled() && m_player->decoder() == player::MultiPlayer::Decoder::Gpu;
+    // canais, atrasaria a legenda em meio minuto. A pausa é só a dos cliques seguidos (updateDecoder).
+    // Com o TinyASR escolhido não há o que esperar: ligar o faz tentar de novo, mesmo que tenha falhado antes.
+    const bool waiting = !id.empty() && !m_subtitles->enabled() && videosOnCpu() && !m_subtitles->tiny().inUse && m_player->decoder() == player::MultiPlayer::Decoder::Gpu;
     if (const bool run = !id.empty() && !waiting; run != m_subtitles->enabled()) {
         m_player->setAudioTap(run);
         m_subtitles->setEnabled(run);
@@ -789,7 +811,8 @@ void MainView::syncSubtitles(const std::vector<Status>& status) {
     // Em tela cheia não há a barra de cima: o aviso usa o lugar da legenda.
     std::string notice = m_fsId.empty() ? "" : decoderNotice();
     if (notice.empty() && !id.empty()) notice = SubtitleSpeech::notice(m_subtitles->tiny());
-    m_subtitleView.update(waiting ? Service::Status{Service::State::Preparing, {}} : m_subtitles->status(), m_subtitles->caption(), id, it != status.end() && it->state == VlcState::Playing,
+    const Service::Status state = waiting ? Service::Status{Service::State::Preparing, {}} : m_subtitles->status();
+    m_subtitleView.update(state, m_subtitles->caption(), id, it != status.end() && it->state == VlcState::Playing,
                           m_subtitles->stats().behind, notice.c_str());
 }
 
@@ -797,11 +820,6 @@ void MainView::setSubtitles(bool on) {
     if (on && subtitlesMissing()) { m_askInstall = true; return; }
     if (m_settings.subtitles == on) return;
     m_settings.subtitles = on;
-    if (m_settings.decoder == 0) {
-        m_notice = on ? Notice::ToCpu : Notice::ToGpu;
-        m_noticeUntil = 0.0;
-        m_decoderAt = ImGui::GetTime() + 0.5;   // cliques seguidos não reabrem os canais a cada um
-    }
     saveSettings();
 }
 
@@ -848,7 +866,8 @@ void MainView::drawSubtitleConfig() {
         m_subtitleView.setStyle(m_settings.subtitleStyle);
         saveSettings();
     }
-    m_subtitleModels.draw(*m_subtitles, m_app, names[lang]);
+    m_subtitleCapture.draw(*m_subtitles);
+    m_subtitleModels.draw(*m_subtitles, m_app);
     ImGui::EndDisabled();
     // Os controles do tema não esmaecem sozinhos: um véu da cor do cartão faz isso.
     if (missing) ImGui::GetWindowDrawList()->AddRectFilled(from, ImVec2(from.x + width, ImGui::GetItemRectMax().y + 1), (col::kCard & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 150));
@@ -963,7 +982,7 @@ void MainView::applyPlayback() {
     using player::MultiPlayer;
     m_player->setGridQuality(m_settings.gridQuality == 2   ? MultiPlayer::GridQuality::High
                              : m_settings.gridQuality == 1 ? MultiPlayer::GridQuality::Medium : MultiPlayer::GridQuality::Low);
-    updateDecoder();
+    updateDecoder(true);
 }
 
 void MainView::applySavedLanguage() {
@@ -1027,7 +1046,7 @@ void MainView::loadSettings() {
     m_player->setLayout(m_settings.layout == 1 ? Layout::Tabs : Layout::Grid);
     m_player->setVolume(m_settings.volume);
     applyPlayback();   // com as legendas já ligadas, os canais abrem direto no processador
-    if (subtitlesOn() && m_settings.decoder == 0) m_notice = Notice::ToCpu;
+    if (videosOnCpu() && m_settings.decoder == 0) m_notice = Notice::ToCpu;
     Thumbnails::get().setMaxConcurrent(m_settings.maxThumbs);
     if (migrated) saveSettings();
 }

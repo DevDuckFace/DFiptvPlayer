@@ -64,7 +64,7 @@ void pickCompanion(SubtitleService& service, ModelKind kind, App& app) {
 
 } // namespace
 
-void SubtitleModels::draw(SubtitleService& service, App& app, const char* target) {
+void SubtitleModels::draw(SubtitleService& service, App& app) {
     const bool busy = service.busy() || g_pickingFile;
     const ModelStatus translate = service.model(ModelKind::Translate), speech = service.model(ModelKind::Speech);
     // Um modelo que sumiu ou parou de abrir precisa ser visto.
@@ -79,16 +79,17 @@ void SubtitleModels::draw(SubtitleService& service, App& app, const char* target
     }
 
     hint(tr("models.hint"));
+    hint(tr("models.memory_hint"));
     ImGui::Dummy(ImVec2(0, 0));
-    drawModel(service, ModelKind::Translate, app, target, busy);
+    drawModel(service, ModelKind::Translate, app, busy);
     ImGui::Dummy(ImVec2(0, S(4)));
-    drawModel(service, ModelKind::Speech, app, target, busy);
+    drawModel(service, ModelKind::Speech, app, busy);
     m_speech.drawInstalled(service, service.tiny(), busy);
     ImGui::Dummy(ImVec2(0, S(4)));
     drawRuntime(service, busy);
 }
 
-void SubtitleModels::drawModel(SubtitleService& service, ModelKind kind, App& app, const char* target, bool busy) {
+void SubtitleModels::drawModel(SubtitleService& service, ModelKind kind, App& app, bool busy) {
     using Test = ModelStatus::Test;
     const ModelStatus m = service.model(kind);
     ImGui::PushID(static_cast<int>(kind));
@@ -103,12 +104,11 @@ void SubtitleModels::drawModel(SubtitleService& service, ModelKind kind, App& ap
     }
 
     if (!m.fallbackKey.empty()) note(trf(m.fallbackKey.c_str(), fileName(m.chosen)), col::kWarn);
-    for (const auto& key : m.warningKeys) note(trf(key.c_str(), target), col::kWarn);
     if (m.test == Test::Testing) {
         working(trf("models.testing", fileName(m.testing)), service);
     } else if (m.test == Test::NeedsCompanion) {
-        // O modelo serve, mas vem em dois arquivos: nada muda até a pessoa apontar o segundo.
-        note(trf("models.mmproj_needed", fileName(m.testing)), col::kText);
+        // O modelo abriu, mas sozinho não ouve: nada muda até a pessoa apontar o mmproj.
+        hint((std::string(tr("models.mmproj_needed")) + " " + trf("models.mmproj_deaf", fileName(m.testing))).c_str());
         if (!m.companionHint.empty()) hint(trf("models.mmproj_hint", m.companionHint).c_str());
         if (!m.reasonKey.empty()) note(tr(m.reasonKey.c_str()), col::kError);
         ImGui::BeginDisabled(busy);
@@ -119,7 +119,9 @@ void SubtitleModels::drawModel(SubtitleService& service, ModelKind kind, App& ap
     } else {
         if (m.test == Test::Accepted && m.fallbackKey.empty()) note(tr("models.accepted"), col::kOk);
         if (m.test == Test::Rejected)
-            note(trf("models.rejected", fileName(m.testing)) + " " + trf(m.reasonKey.c_str(), target) + " " + tr("models.kept"), col::kError);
+            note(trf("models.rejected", fileName(m.testing)) + " " + tr(m.reasonKey.c_str()) + " " + tr("models.kept"), col::kError);
+        const bool withCompanion = !m.companion.empty();
+        if (m.takesCompanion && !withCompanion) hint(tr("models.mmproj_needed"));
         ImGui::BeginDisabled(busy);
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * (busy ? 0.5f : 1.0f));
         if (button(tr("models.choose")))
@@ -128,9 +130,10 @@ void SubtitleModels::drawModel(SubtitleService& service, ModelKind kind, App& ap
             place(tr("models.use_default"), false);
             if (button(tr("models.use_default"))) service.chooseModel(kind, "");
         }
-        if (own && !m.companion.empty()) {
-            place(tr("models.mmproj_change"), false);
-            if (button(tr("models.mmproj_change"))) pickCompanion(service, kind, app);
+        if (m.takesCompanion) {
+            const char* label = tr(withCompanion ? "models.mmproj_change" : "models.mmproj_choose");
+            place(label, false);
+            if (button(label)) pickCompanion(service, kind, app);
         }
         ImGui::PopStyleVar();
         ImGui::EndDisabled();
