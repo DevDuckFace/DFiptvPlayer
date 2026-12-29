@@ -97,6 +97,7 @@ void drawIcon(ImDrawList* dl, Icon icon, ImVec2 center, float size, ImU32 color)
 void title(const char* text);       // título da tela
 void subtitle(const char* text);    // título de grupo ou card
 void hint(const char* text);        // texto de apoio
+void disclosure(const char* id, const char* title, bool* open);   // título de um grupo que abre e fecha
 // Largura em pixels de um texto qualquer, em qualquer escrita (ver ScriptText.h).
 float textWidth(ImFont* font, const char* text, const char* end = nullptr);
 // Texto com quebra de linha na largura dada (0 = até a borda), em qualquer escrita.

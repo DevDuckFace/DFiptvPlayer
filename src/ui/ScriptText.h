@@ -7,6 +7,10 @@
 
 #include <imgui.h>
 
+#include <cstdint>
+#include <string>
+#include <vector>
+
 namespace dfiptv::ui {
 
 // O texto tem alguma letra que o ImGui não desenharia direito com esta fonte?
@@ -21,10 +25,22 @@ struct ShapedText {
 };
 // `wrap`: quebra em linhas de até maxW; sem ele, uma linha com reticências.
 const ShapedText& shapedText(ImFont* font, const char* text, const char* end, float maxW, bool wrap);
-// Legendas: qualquer altura de linha, semibold, sempre pelo DirectWrite.
-const ShapedText& shapedLine(float lineHeight, const char* text);
-float lineWidth(float lineHeight, const char* text, const char* end);   // só mede, sem criar textura
 void drawShaped(ImDrawList* dl, const ShapedText& t, ImVec2 pos, ImU32 color);
+
+// Uma linha de legenda, em qualquer fonte do Windows e altura: só a cobertura, a cor entra no CaptionCanvas.
+struct CaptionFont {
+    const char* family = "Segoe UI";
+    bool        bold = true;       // na Segoe UI, a semibold
+    bool        outline = false;
+};
+struct CaptionLine {
+    bool ready = false;            // falso: ficou para um dos próximos quadros (limite de tempo)
+    int  w = 0, h = 0, pad = 0;    // tamanho das máscaras, com a folga em volta do texto
+    int  width = 0;                // só o texto
+    std::vector<uint8_t> ink, edge;
+};
+const CaptionLine& captionLine(const CaptionFont& font, float lineHeight, const std::string& text);
+float captionWidth(const CaptionFont& font, float lineHeight, const std::string& text);   // só mede
 
 // Uma vez por quadro, antes do NewFrame: solta as texturas que saíram da tela.
 void shapedTextNewFrame();

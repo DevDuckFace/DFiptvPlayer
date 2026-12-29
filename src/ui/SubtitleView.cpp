@@ -13,18 +13,19 @@
 #include <cstring>
 #include <cwchar>
 #include <set>
+#include <unordered_map>
 
 namespace dfiptv::ui {
 
 namespace {
 
 constexpr double kCorrectionPause = 0.35;   // segundos entre correções da mesma fala
-constexpr float  kMaxLineToHeight = 24.0f;  // linhas compridas cansam: melhor duas
-constexpr float  kFlowLineToHeight = 30.0f; // na faixa da Grade: mais larga, para subir menos vezes
+constexpr float  kMaxLineToHeight = 24.0f;  // avisos: linhas compridas cansam, melhor duas
+constexpr float  kFlowLineToHeight = 30.0f; // a fala: mais larga, para subir menos vezes
 constexpr double kSlide = 0.18;             // segundos que a linha leva para subir
 constexpr double kLongPrepare = 4.0;        // segundos; depois disso, explica a demora
 constexpr double kBehindAfter = 2.0;   // sem fala na tela por este tempo, vale avisar que ela está se perdendo
-constexpr ImU32  kBoxColor = IM_COL32(9, 11, 15, 255);
+constexpr CaptionFont kNoticeFont{};
 
 bool ideographic(unsigned c) {
     return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF);
@@ -94,19 +95,6 @@ std::vector<Break> breaksIn(const std::string& text, std::size_t from) {
     return out;
 }
 
-// O motor às vezes passa o fim de uma fala para o começo da seguinte: tira de `old` o que `fresh` repete.
-std::string withoutRepeat(const std::string& old, const std::string& fresh) {
-    for (std::size_t at = 0; at < old.size();) {
-        const std::size_t n = old.size() - at;
-        if (fresh.compare(0, n, old, at, n) == 0 && (fresh.size() == n || fresh[n] == ' ' || pauses(static_cast<unsigned char>(fresh[n]))))
-            return old.substr(0, at ? at - 1 : 0);
-        const std::size_t space = old.find(' ', at);
-        if (space == std::string::npos) break;
-        at = space + 1;
-    }
-    return old;
-}
-
 } // namespace
 
 void SubtitleView::update(const subtitles::SubtitleService::Status& status, const subtitles::Caption& caption,
@@ -118,9 +106,6 @@ void SubtitleView::update(const subtitles::SubtitleService::Status& status, cons
         m_spokenAt = ImGui::GetTime();
         m_cue = 0;
         m_text.clear();
-        m_previous.clear();
-        m_shown.clear();
-        m_spans.clear();
         m_flow.clear();
         m_flowShown.clear();
         m_flowSlideAt = -1.0;
@@ -152,15 +137,6 @@ void SubtitleView::update(const subtitles::SubtitleService::Status& status, cons
     const bool grows = text.size() >= m_text.size() && text.compare(0, m_text.size(), m_text) == 0;
     const double now = ImGui::GetTime();
     if (tone == Tone::Speech && m_tone == tone && cue == m_cue && !grows && now - m_changedAt < kCorrectionPause) return;
-    // Entrou outra fala: a última linha da anterior sobe, e dá tempo de terminar de ler.
-    if (tone != Tone::Speech) m_previous.clear();
-    else if (cue == m_cue) m_previous = withoutRepeat(m_previous, text);
-    else {
-        m_previous.clear();
-        if (m_tone == Tone::Speech)
-            for (std::size_t i = m_shown.size(); i > 0 && m_previous.empty(); --i) m_previous = withoutRepeat(m_shown[i - 1].text, text);
-    }
-    if (tone != m_tone || cue != m_cue) m_spans.clear();
     m_text = std::move(text);
     m_tone = tone;
     m_cue = cue;
@@ -169,150 +145,124 @@ void SubtitleView::update(const subtitles::SubtitleService::Status& status, cons
     else m_flow.silence(now);
 }
 
-// As quebras já feitas ficam enquanto a linha delas não mudar: numa fala que cresce, só a
-// última linha se mexe.
-void SubtitleView::breakLines(float line, float maxW) {
-    if (line != m_line || maxW != m_maxW) m_spans.clear();
-    else if (m_text == m_broken && !m_spans.empty()) return;
-    m_line = line;
-    m_maxW = maxW;
-    std::vector<Span> spans;
-    std::size_t from = 0;
-    // Fala que cresce ou se corrige: a linha enche até o fim, e o que já foi escrito não muda de lugar.
-    const bool growing = !m_spans.empty();
-    for (std::size_t i = 0; i + 1 < m_spans.size(); ++i) {
-        const Span s = m_spans[i];
-        const std::size_t next = m_spans[i + 1].from;
-        if (next >= m_text.size() || m_text.compare(0, next, m_broken, 0, next) != 0) break;
-        spans.push_back(s);
-        from = next;
+namespace {
+
+// Enquanto uma linha espera a hora de subir, as mesmas contas voltam a cada quadro: guarda as respostas.
+SubtitleFlow::Text measure(const CaptionFont& font, float line) {
+    static std::unordered_map<std::string, float> widths;
+    static std::unordered_map<std::string, std::vector<SubtitleFlow::Break>> breaks;
+    if (widths.size() > 2000) widths.clear();
+    if (breaks.size() > 50) breaks.clear();
+    SubtitleFlow::Text t;
+    t.width = [font, line](const std::string& s) {
+        const auto [it, fresh] = widths.try_emplace(std::string(font.family) + (font.bold ? "b" : "r") + std::to_string(static_cast<int>(line)) + '|' + s);
+        if (fresh) it->second = captionWidth(font, line, s);
+        return it->second;
+    };
+    t.breaks = [](const std::string& s, std::size_t from) {
+        const auto [it, fresh] = breaks.try_emplace(std::to_string(from) + '|' + s);
+        if (fresh)
+            for (const Break& b : breaksIn(s, from)) it->second.push_back({b.to, b.next, b.cost < 1.0f});
+        return it->second;
+    };
+    return t;
+}
+
+CaptionFont fontOf(const SubtitleStyle& s) { return {s.family(), s.bold, s.outline()}; }
+
+std::string styleKey(const SubtitleStyle& s) {
+    std::string k;
+    for (const int v : {s.font, static_cast<int>(s.bold), s.size, s.color, s.background}) k += std::to_string(v) + ',';
+    return k;
+}
+
+float stripLine(float areaHeight, const SubtitleStyle& style) {
+    const float line = std::clamp(areaHeight * 0.062f, S(26), S(36)) * style.scale();
+    return std::floor(std::min(line, (areaHeight * 0.34f - S(14)) * 0.5f));   // na janela pequena, os vídeos vêm primeiro
+}
+
+} // namespace
+
+float SubtitleView::stripHeight(float areaHeight) const { return stripLine(areaHeight, m_style) * 2.0f + S(14); }
+
+void SubtitleView::drawStrip(ImVec2 size) {
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(size);
+    if (!m_onStrip) m_painted.clear();   // m_canvas tem o desenho da caixa
+    const int w = static_cast<int>(size.x), h = static_cast<int>(size.y);
+    const float full = std::floor((size.y - S(14)) * 0.5f);
+    bool changed = false;
+    // Um aviso entra no lugar da fala; sem aviso, a última fala ainda fica o tempo de ler.
+    if (m_tone == Tone::Speech || m_text.empty()) {
+        const float maxW = std::floor(std::min(size.x - S(32), full * kFlowLineToHeight));
+        changed = paintFlow(w, h, full, maxW, S(6));
+    } else {
+        const float line = std::min(std::floor(full / m_style.scale()), S(26));
+        const std::vector<std::string>& lines = noticeLines(line, std::min(size.x - S(32), line * kMaxLineToHeight));
+        changed = paintNotice(lines, w, h, line, m_style.fill(), S(6));
     }
-    const auto widthOf = [&](std::size_t a, std::size_t b) { return lineWidth(line, m_text.c_str() + a, m_text.c_str() + b); };
-    while (from < m_text.size()) {
-        const float whole = widthOf(from, m_text.size());
-        if (whole <= maxW) { spans.push_back({from, m_text.size()}); break; }
-        // Cabendo em duas linhas, busca duas parecidas; senão, enche esta.
-        const std::vector<Break> breaks = breaksIn(m_text, from);
-        const bool two = !growing && whole <= maxW * 1.9f;
-        const Break* best = nullptr;
-        float bestCost = 0.0f;
-        for (const Break& b : breaks) {
-            const float w = widthOf(from, b.to);
-            if (w > maxW) break;
-            const float rest = whole - w;
-            const float cost = growing ? -w : b.cost + (two ? std::fabs(w - rest) / maxW + (rest > maxW ? 4.0f : 0.0f) : (maxW - w) / maxW * 1.5f);
-            if (!best || cost < bestCost) { best = &b; bestCost = cost; }
-        }
-        if (best) {
-            spans.push_back({from, best->to});
-            from = best->next;
-            continue;
-        }
-        // Uma palavra maior que a linha: corta entre letras.
-        std::size_t to = from;
-        const char* base = m_text.c_str();
-        while (to < m_text.size()) {
-            unsigned c = 0;
-            const std::size_t next = to + ImTextCharFromUtf8(&c, base + to, base + m_text.size());
-            if (to > from && widthOf(from, next) > maxW) break;
-            to = next;
-        }
-        spans.push_back({from, to});
-        from = to;
+    if (changed) m_strip.upload(m_canvas);
+    m_onStrip = true;
+    m_strip.draw(ImGui::GetWindowDrawList(), ImVec2(std::floor(p.x), std::floor(p.y)));
+}
+
+void SubtitleView::drawOverlay(ImVec2 videoMin, ImVec2 videoMax, float bottom) {
+    const float h = videoMax.y - videoMin.y, w = videoMax.x - videoMin.x;
+    const float full = std::clamp(h * 0.056f, S(26), S(64));
+    const bool flow = m_tone == Tone::Speech || m_text.empty();
+    if (m_onStrip) m_painted.clear();
+    m_onStrip = false;
+    const float line = std::floor(flow ? std::min(full * m_style.scale(), h * 0.16f) : std::min(full * 0.8f, S(32)));
+    const ImVec2 pad(std::floor(line * 0.5f), std::floor(line * 0.22f));
+    const float room = std::min(w * 0.86f, line * (flow ? kFlowLineToHeight : kMaxLineToHeight)) - pad.x * 2;
+    int bw = 0, bh = 0;
+    bool changed = false;
+    if (flow) {   // enquanto há fala a caixa não muda de tamanho nem de lugar
+        bw = static_cast<int>(room + pad.x * 2);
+        bh = static_cast<int>(line * 2 + pad.y * 2);
+        changed = paintFlow(bw, bh, line, std::floor(room), S(8));
+        if (m_flowShown.empty()) return;
+    } else {
+        const std::vector<std::string>& lines = noticeLines(line, room);
+        float widest = 0.0f;
+        for (const auto& l : lines) widest = std::max(widest, captionWidth(kNoticeFont, line, l));
+        bw = static_cast<int>(widest + pad.x * 2);
+        bh = static_cast<int>(line * static_cast<float>(lines.size()) + pad.y * 2);
+        changed = paintNotice(lines, bw, bh, line, SubtitleStyle::kFill[SubtitleStyle::Black], S(8));
     }
-    m_spans = std::move(spans);
-    m_broken = m_text;
+    const ImVec2 vp = ImGui::GetMainViewport()->Pos;
+    m_overlay = {static_cast<int>((videoMin.x + videoMax.x - bw) * 0.5f - vp.x), static_cast<int>(bottom - bh - vp.y), true, changed || m_overlay.stale};
+}
+
+void SubtitleView::finish(void* window, bool visible) {
+    if (visible && m_overlay.wanted) {
+        m_layer.show(window, m_canvas, m_overlay.x, m_overlay.y, m_overlay.stale);
+        m_overlay.stale = false;
+    } else {
+        m_layer.hide();
+    }
+    m_overlay.wanted = false;
 }
 
 // Troca o que está na tela só quando as letras novas estão prontas: nunca pisca vazio.
-bool SubtitleView::ready(float line, float maxW) {
-    if (m_text.empty()) { m_shown.clear(); return false; }
-    breakLines(line, maxW);
-    std::vector<Shown> next;
-    bool complete = true;
-    const std::size_t first = m_tone == Tone::Speech && m_spans.size() > 2 ? m_spans.size() - 2 : 0;
-    for (std::size_t i = first; i < m_spans.size() && next.size() < 2; ++i) {
-        Shown s{m_text.substr(m_spans[i].from, m_spans[i].to - m_spans[i].from)};
-        const ShapedText& t = shapedLine(line, s.text.c_str());
-        complete &= t.texture != ImTextureID{};
-        s.width = t.width;
-        next.push_back(std::move(s));
-    }
-    if (next.size() == 1 && !m_previous.empty()) {
-        Shown s{m_previous};
-        const ShapedText& t = shapedLine(line, s.text.c_str());
-        complete &= t.texture != ImTextureID{};
-        s.width = t.width;
-        if (s.width <= maxW) next.insert(next.begin(), std::move(s));
-    }
-    if (complete || m_shown.empty()) {
-        m_shown = std::move(next);
-        m_shownLine = line;
-        m_shownTone = m_tone;
-    }
-    return !m_shown.empty();
-}
-
-float SubtitleView::width() const {
-    float w = 0.0f;
-    for (const Shown& s : m_shown) w = std::max(w, s.width);
-    return w;
-}
-
-void SubtitleView::drawLines(ImVec2 center, float line) {
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImU32 ink = m_shownTone == Tone::Speech ? col::kText : m_shownTone == Tone::Error ? col::kError : col::kTextDim;
-    // Na fala a primeira linha fica sempre na mesma altura, haja ou não a segunda.
-    float y = center.y - line * (m_shownTone == Tone::Speech ? 1.0f : static_cast<float>(m_shown.size()) * 0.5f);
-    for (const Shown& s : m_shown) {
-        drawShaped(dl, shapedLine(line, s.text.c_str()), ImVec2(center.x - s.width * 0.5f, y - S(1)), ink);
-        y += line;
-    }
-}
-
-namespace {
-float stripLine(float areaHeight) { return std::floor(std::clamp(areaHeight * 0.062f, S(26), S(36))); }
-}
-
-float SubtitleView::stripHeight(float areaHeight) { return stripLine(areaHeight) * 2.0f + S(14); }
-
-void SubtitleView::drawStrip(ImVec2 size) {
-    const ImVec2 p = ImGui::GetCursorScreenPos(), e(p.x + size.x, p.y + size.y);
-    ImGui::GetWindowDrawList()->AddRectFilled(p, e, kBoxColor, S(6));
-    ImGui::Dummy(size);
-    const float full = std::floor((size.y - S(14)) * 0.5f);
-    // Um aviso entra no lugar da fala; sem aviso, a última fala ainda fica o tempo de ler.
-    if (m_tone == Tone::Speech || m_text.empty()) { drawFlow(p, e, full); return; }
-    m_flow.clear();
-    m_flowShown.clear();
-    const float line = std::min(full, S(26));
-    if (!ready(line, std::min(size.x - S(32), line * kMaxLineToHeight))) return;
-    ImGui::PushClipRect(p, e, true);
-    drawLines(ImVec2((p.x + e.x) * 0.5f, (p.y + e.y) * 0.5f), m_shownLine);
-    ImGui::PopClipRect();
-}
-
-void SubtitleView::drawFlow(ImVec2 min, ImVec2 max, float line) {
+bool SubtitleView::paintFlow(int w, int h, float line, float maxW, float rounding) {
     const double now = ImGui::GetTime();
-    const float maxW = std::floor(std::min(max.x - min.x - S(32), line * kFlowLineToHeight));
-    if (now - m_flowDrawnAt > 0.5) {   // a Grade estava escondida: recomeça da fala atual
+    const CaptionFont font = fontOf(m_style);
+    const std::string look = styleKey(m_style) + std::to_string(static_cast<int>(line));
+    if (now - m_flowDrawnAt > 0.5) {   // a legenda estava escondida: recomeça da fala atual
         m_flow.clear();
         m_flowShown.clear();
         if (m_tone == Tone::Speech) m_flow.speech(m_cue, m_text);
+    } else if (look != m_flowLook) {
+        m_flow.relayout();             // outra letra ou outro tamanho
     }
+    m_flowLook = look;
     m_flowDrawnAt = now;
-    SubtitleFlow::Text measure;
-    measure.width = [&](const std::string& s) { return lineWidth(line, s.c_str(), s.c_str() + s.size()); };
-    measure.breaks = [](const std::string& s, std::size_t from) {
-        std::vector<SubtitleFlow::Break> out;
-        for (const Break& b : breaksIn(s, from)) out.push_back({b.to, b.next, b.cost < 1.0f});
-        return out;
-    };
-    m_flow.step(now, maxW, measure);
+    m_flow.step(now, maxW, measure(font, line));
 
     bool complete = true, changed = m_flow.lines().size() != m_flowShown.size();
     for (std::size_t i = 0; i < m_flow.lines().size(); ++i) {
-        complete &= shapedLine(line, m_flow.lines()[i].text.c_str()).texture != ImTextureID{};
+        complete &= captionLine(font, line, m_flow.lines()[i].text).ready;
         changed = changed || m_flow.lines()[i].text != m_flowShown[i];
     }
     if (changed && complete) {
@@ -324,37 +274,104 @@ void SubtitleView::drawFlow(ImVec2 min, ImVec2 max, float line) {
         m_flowShown.clear();
         for (const auto& l : m_flow.lines()) m_flowShown.push_back(l.text);
     }
-    if (m_flowShown.empty()) return;
 
     const float t = m_flowSlideAt < 0.0 ? 1.0f : std::min(1.0f, static_cast<float>((now - m_flowSlideAt) / kSlide));
-    const float rest = (1.0f - t) * (1.0f - t) * line;   // quanto falta subir
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float x = std::floor((min.x + max.x - maxW) * 0.5f), top = std::floor((min.y + max.y) * 0.5f - line);
-    ImGui::PushClipRect(ImVec2(min.x, top), ImVec2(max.x, top + line * 2.0f + S(2)), true);
-    if (t < 1.0f) drawShaped(dl, shapedLine(line, m_flowOut.c_str()), ImVec2(x, top - line + rest - S(1)), (col::kText & ~IM_COL32_A_MASK) | (static_cast<ImU32>((1.0f - t) * 255.0f) << IM_COL32_A_SHIFT));
+    const int rest = static_cast<int>(std::lround((1.0f - t) * (1.0f - t) * line));   // quanto falta subir
+    std::string key = "f" + look + '|' + std::to_string(w) + 'x' + std::to_string(h) + '|' + std::to_string(t < 1.0f ? t : 1.0f) + '|';
+    for (const auto& s : m_flowShown) {
+        complete &= captionLine(font, line, s).ready;
+        key += s + '\n';
+    }
+    if (key == m_painted || (!complete && !m_painted.empty())) return false;
+    m_painted = std::move(key);
+    m_canvas.reset(w, h, m_style.fill(), rounding);
+    const int step = static_cast<int>(line), x = static_cast<int>((w - maxW) * 0.5f), top = h / 2 - step, up = static_cast<int>(S(1));
+    const int spill = m_style.outline() ? static_cast<int>(line * 0.1f) : 0;   // o contorno passa um pouco da linha
+    if (t < 1.0f) m_canvas.text(captionLine(font, line, m_flowOut), x, top - step + rest - up, m_style.ink(), 1.0f - t, top - spill, top + step * 2 + 2);
     for (std::size_t i = 0; i < m_flowShown.size(); ++i)
-        drawShaped(dl, shapedLine(line, m_flowShown[i].c_str()), ImVec2(x, top + line * static_cast<float>(i) + rest - S(1)), col::kText);
-    ImGui::PopClipRect();
+        m_canvas.text(captionLine(font, line, m_flowShown[i]), x, top + step * static_cast<int>(i) + rest - up, m_style.ink(), 1.0f, top - spill, top + step * 2 + 2 + spill);
+    return true;
 }
 
-SubtitleView::Box SubtitleView::drawOverlay(ImVec2 videoMin, ImVec2 videoMax, float bottom) {
-    const float h = videoMax.y - videoMin.y, w = videoMax.x - videoMin.x;
-    const float full = std::floor(std::clamp(h * 0.056f, S(26), S(64)));
-    const float line = m_tone == Tone::Speech ? full : std::floor(std::min(full * 0.8f, S(32)));
-    const ImVec2 pad(std::floor(line * 0.5f), std::floor(line * 0.22f));
-    if (!ready(line, std::min(w * 0.86f, line * kMaxLineToHeight) - pad.x * 2)) return {};
-    // Pixels inteiros e pares: a caixa não treme de lado e coincide com o recorte da janela.
-    const float bw = std::ceil(width() * 0.5f) * 2.0f + pad.x * 2, bh = m_shownLine * static_cast<float>(m_shown.size()) + pad.y * 2;
-    const float cx = std::floor((videoMin.x + videoMax.x) * 0.5f);
-    Box box;
-    box.min = ImVec2(cx - std::floor(bw * 0.5f), std::floor(bottom - (m_shownTone == Tone::Speech ? m_shownLine * 2.0f + pad.y * 2 : bh)));
-    box.max = ImVec2(box.min.x + bw, box.min.y + bh);
-    box.rounding = S(8);
-    // Um pixel maior e com cantos menores que o recorte: nenhuma borda clara aparece nele.
+// Um aviso, em até duas linhas parecidas.
+const std::vector<std::string>& SubtitleView::noticeLines(float line, float maxW) {
+    m_flow.clear();
+    m_flowShown.clear();
+    const std::string key = m_text + '|' + std::to_string(line) + '|' + std::to_string(maxW);
+    if (key == m_noticeKey) return m_notice;
+    m_noticeKey = key;
+    m_notice = {m_text};
+    const float whole = captionWidth(kNoticeFont, line, m_text);
+    if (whole <= maxW) return m_notice;
+    float best = 0.0f;
+    for (const Break& b : breaksIn(m_text, 0)) {
+        const float w = captionWidth(kNoticeFont, line, m_text.substr(0, b.to));
+        if (w > maxW) break;
+        const float cost = b.cost + std::fabs(w - (whole - w)) / maxW + (whole - w > maxW ? 4.0f : 0.0f);
+        if (m_notice.size() == 2 && cost >= best) continue;
+        best = cost;
+        m_notice = {m_text.substr(0, b.to), m_text.substr(b.next)};
+    }
+    return m_notice;
+}
+
+bool SubtitleView::paintNotice(const std::vector<std::string>& lines, int w, int h, float line, ImU32 fill, float rounding) {
+    std::string key = "n" + std::to_string(static_cast<int>(m_tone)) + '|' + std::to_string(w) + 'x' + std::to_string(h) + '|' + std::to_string(line) + '|' + std::to_string(fill) + '|';
+    bool complete = true;
+    for (const auto& s : lines) {
+        complete &= captionLine(kNoticeFont, line, s).ready;
+        key += s + '\n';
+    }
+    if (key == m_painted || (!complete && !m_painted.empty())) return false;
+    m_painted = std::move(key);
+    m_canvas.reset(w, h, fill, rounding);
+    float y = (static_cast<float>(h) - line * static_cast<float>(lines.size())) * 0.5f - S(1);
+    for (const auto& s : lines) {
+        const CaptionLine& l = captionLine(kNoticeFont, line, s);
+        m_canvas.text(l, (w - l.width) / 2, static_cast<int>(y), m_tone == Tone::Error ? col::kError : col::kTextDim, 1.0f, 0, h);
+        y += line;
+    }
+    return true;
+}
+
+void SubtitleSample::draw(const SubtitleStyle& style, const char* text, float width) {
+    const float line = std::floor(S(26) * style.scale());
+    const ImVec2 size(std::floor(width), std::floor(S(26) * SubtitleStyle::kScale[3]) * 2.0f + S(40));   // a altura não muda com o tamanho da letra
+    const ImVec2 p = ImGui::GetCursorScreenPos(), e(p.x + size.x, p.y + size.y);
+    ImGui::Dummy(size);
+    // Uma paisagem clara por trás: é nela que se vê a transparência e o contorno.
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(ImVec2(box.min.x - 1, box.min.y - 1), ImVec2(box.max.x + 1, box.max.y + 1), kBoxColor, S(6));
-    drawLines(ImVec2(cx, box.min.y + pad.y + m_shownLine * (m_shownTone == Tone::Speech ? 1.0f : static_cast<float>(m_shown.size()) * 0.5f)), m_shownLine);
-    return box;
+    dl->PushClipRect(p, e, true);
+    const float ground = p.y + size.y * 0.62f;
+    dl->AddRectFilledMultiColor(p, ImVec2(e.x, ground), IM_COL32(70, 132, 196, 255), IM_COL32(110, 168, 214, 255), IM_COL32(222, 214, 190, 255), IM_COL32(196, 208, 212, 255));
+    dl->AddCircleFilled(ImVec2(p.x + size.x * 0.82f, p.y + size.y * 0.30f), S(18), IM_COL32(255, 240, 196, 255));
+    dl->AddTriangleFilled(ImVec2(p.x + size.x * 0.02f, ground), ImVec2(p.x + size.x * 0.24f, p.y + size.y * 0.16f), ImVec2(p.x + size.x * 0.50f, ground), IM_COL32(92, 116, 138, 255));
+    dl->AddTriangleFilled(ImVec2(p.x + size.x * 0.32f, ground), ImVec2(p.x + size.x * 0.56f, p.y + size.y * 0.30f), ImVec2(p.x + size.x * 0.80f, ground), IM_COL32(120, 142, 156, 255));
+    dl->AddRectFilledMultiColor(ImVec2(p.x, ground), e, IM_COL32(98, 142, 84, 255), IM_COL32(128, 160, 92, 255), IM_COL32(74, 110, 66, 255), IM_COL32(60, 96, 60, 255));
+
+    const ImVec2 pad(std::floor(line * 0.5f), std::floor(line * 0.22f));
+    const int w = static_cast<int>(size.x - S(24)), h = static_cast<int>(line * 2 + pad.y * 2);
+    const std::string key = styleKey(style) + std::to_string(w) + '|' + std::to_string(line) + text;
+    if (key != m_key) {
+        const CaptionFont font = fontOf(style);
+        SubtitleFlow flow;
+        flow.speech(1, text);
+        flow.step(0.0, static_cast<float>(w) - pad.x * 2, measure(font, line));
+        bool complete = true;
+        for (const auto& l : flow.lines()) complete &= captionLine(font, line, l.text).ready;
+        if (complete) {
+            m_canvas.reset(w, h, style.fill(), S(8));
+            int y = static_cast<int>(pad.y - S(1));
+            for (const auto& l : flow.lines()) {
+                m_canvas.text(captionLine(font, line, l.text), static_cast<int>(pad.x), y, style.ink(), 1.0f, 0, h);
+                y += static_cast<int>(line);
+            }
+            m_texture.upload(m_canvas);
+            m_key = key;
+        }
+    }
+    m_texture.draw(dl, ImVec2(std::floor(p.x + S(12)), std::floor(e.y - S(12) - static_cast<float>(m_canvas.height()))));
+    dl->PopClipRect();
 }
 
 } // namespace dfiptv::ui

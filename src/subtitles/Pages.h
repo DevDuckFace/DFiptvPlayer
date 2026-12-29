@@ -49,14 +49,17 @@ public:
             for (size_t i = 0; i < std::min(agreed, known.shown); ++i) units[i].text = known.units[i].text;
             if (show < known.shown) return {};
         }
-        known = {units, pts, show};
+        known.units = units;
+        known.pts = pts;
+        known.shown = show;
 
         std::vector<PhraseUpdate> out;
-        for (size_t from = 0; from < show && out.size() < kPagesPerPhrase;) {
+        size_t page = 0;
+        for (size_t from = 0; from < show && page < kPagesPerPhrase; ++page) {
             const size_t end = pageEnd(units, from, show);
             PhraseUpdate u;
             u.source = s.source;
-            u.phrase = s.phrase * kPagesPerPhrase + out.size();
+            u.phrase = s.phrase * kPagesPerPhrase + page;
             u.translated = true;
             u.final = s.final || end < show;
             u.language = s.language;
@@ -67,14 +70,18 @@ public:
                 u.marks.push_back({uint32_t(u.text.size()), pts[i]});
             }
             u.stable = uint32_t(u.text.size());
-            out.push_back(std::move(u));
             from = end;
+            // Uma página pronta não vai de novo enquanto a frase cresce: chegaria como fala atrasada.
+            if (known.sent.size() <= page) known.sent.resize(page + 1);
+            if (known.sent[page] == std::pair(u.text, u.final)) continue;
+            known.sent[page] = {u.text, u.final};
+            out.push_back(std::move(u));
         }
         return out;
     }
 
 private:
-    struct Known { std::vector<Unit> units; std::vector<int64_t> pts; size_t shown = 0; };
+    struct Known { std::vector<Unit> units; std::vector<int64_t> pts; size_t shown = 0; std::vector<std::pair<std::string, bool>> sent; };   // sent: o que já foi de cada página
 
     static bool same(std::string_view a, std::string_view b) {   // sem ligar para maiúscula e vírgula
         auto trim = [](std::string_view s) {

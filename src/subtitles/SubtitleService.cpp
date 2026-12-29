@@ -4,6 +4,8 @@
 #include "ModelFile.h"
 #include "PackItems.h"
 #include "Protocol.h"
+#include "TinyInstall.h"
+#include "TinyText.h"
 #include "core/Log.h"
 #include "core/Util.h"
 
@@ -16,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <thread>
 
 namespace dfiptv::subtitles {
@@ -36,10 +39,20 @@ struct Handle {
 
 // O processo auxiliar. Morre com este objeto, e com o app mesmo que o app caia: quem o mata é o
 // Windows, ao fechar o Job.
+struct Files : Paths {
+    std::string companion;   // o mmproj do modelo de fala; "" = ele não precisa
+    // Fala com o TinyASR: `speechModel` é o programa dele, e `companion`, como abri-lo.
+    void useTiny(const std::filesystem::path& folder, const std::string& language, int threads) {
+        speechModel = util::narrow((folder / L"1" / L"dfiptv-tinyasr.exe").wstring());
+        companion = "tinyasr|" + language + "|" + std::to_string(threads) + "|" + util::narrow((folder / L"modelos").wstring());
+    }
+    bool tiny() const { return companion.rfind("tinyasr|", 0) == 0; }
+};
+
 class Helper {
 public:
     // `trial`: abre só para um teste (Msg::Tested) e sai: "fala", ou o idioma em que testar a tradução.
-    static std::unique_ptr<Helper> start(const Paths& p, const std::string& trial = {}) {
+    static std::unique_ptr<Helper> start(const Files& p, const std::string& trial = {}) {
         auto me = std::make_unique<Helper>();
         Handle childIn, childOut, job(CreateJobObjectW(nullptr, nullptr));
         SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
@@ -64,7 +77,7 @@ public:
 
         const std::wstring exe = util::widen(p.helperExe);
         std::wstring cmd = L"\"" + exe + L"\" " + std::to_wstring(uintptr_t(childIn.h)) + L" " + std::to_wstring(uintptr_t(childOut.h));
-        for (const auto* s : {&p.speechDlls, &p.llamaDlls, &p.speechModel, &p.translateModel, &p.llamaServer}) cmd += L" \"" + util::widen(*s) + L"\"";
+        for (const auto* s : {&p.speechDlls, &p.llamaDlls, &p.speechModel, &p.translateModel, &p.llamaServer, &p.companion}) cmd += L" \"" + util::widen(*s) + L"\"";
         if (!trial.empty()) cmd += L" " + util::widen(trial);
         PROCESS_INFORMATION pi{};
         const BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
@@ -102,6 +115,7 @@ class Service : public SubtitleService {
 public:
     Service(Paths paths, AudioInput audio) : m_paths(std::move(paths)), m_audio(std::move(audio)) {
         packageChanged();
+        loadTinyFiles();
         loadChoices();
         m_worker = std::thread([this] { work(); });
         m_tasks = std::thread([this] { runTasks(); });
@@ -131,7 +145,7 @@ public:
             m_timeline.clear();
             if (on) {   // religar tenta de novo o que a pessoa escolheu
                 for (auto& c : m_choices) if (c.fallback == "subtitles.model.failed") c.fallback.clear();
-                m_llamaFailed = false;
+                m_llamaFailed = m_tinyFailed = false;
             }
             if (!on && m_helper) {   // ele demora a sair: até lá, religar não é queda, e o que ele disser não vale
                 m_helper->kill();
@@ -202,8 +216,10 @@ public:
         std::lock_guard lock(m_mutex);
         Choice& c = m_choices[int(kind)];
         if (m_task || m_quit) return;
+        c.hint.clear();
         if (path.empty()) {
-            const bool changes = !c.path.empty();
+            const bool changes = !c.path.empty() || (kind == ModelKind::Speech && m_tiny.inUse);
+            if (kind == ModelKind::Speech) m_tiny.inUse = false;
             c = {};
             if (changes) { saveChoices(); restart(); }
             return;
@@ -214,6 +230,16 @@ public:
         c.reason.clear();
         begin([this, kind, path] { testModel(kind, path); });
     }
+    void chooseCompanion(ModelKind kind, const std::string& path) override {
+        std::lock_guard lock(m_mutex);
+        Choice& c = m_choices[int(kind)];
+        const bool asked = c.test == ModelStatus::Test::NeedsCompanion;
+        if (m_task || m_quit || path.empty() || (!asked && c.companion.empty())) return;
+        if (!asked) c.testing = c.path;
+        c.test = ModelStatus::Test::Testing;
+        c.reason.clear();
+        begin([this, kind, model = c.testing, path] { testModel(kind, model, path); });
+    }
     ModelStatus model(ModelKind kind) const override {
         std::lock_guard lock(m_mutex);
         const Choice& c = m_choices[int(kind)];
@@ -223,6 +249,7 @@ public:
         s.testing = c.testing;
         s.reasonKey = c.reason;
         s.fallbackKey = c.fallback;
+        s.companionHint = c.hint;
         if (c.path.empty() || !c.fallback.empty()) {
             s.name = kind == ModelKind::Speech ? "Nemotron 3.5 ASR Streaming 0.6B" : "Hy-MT3 1.8B";
             s.bytes = defaultBytes(kind);
@@ -230,6 +257,7 @@ public:
         }
         s.name = c.file.name;
         s.bytes = c.file.bytes;
+        s.companion = c.companion;
         if (kind == ModelKind::Translate)
             if (const auto w = c.file.languageWarning(m_target); !w.empty()) s.warningKeys.push_back(w);
         if (c.slow) s.warningKeys.push_back("subtitles.model.warn_slow");
@@ -275,18 +303,88 @@ public:
         RuntimeStatus s = m_update;
         s.original = originalLlama();
         s.current = currentLlama();
+        s.speechToo = !m_choices[1].companion.empty() && m_choices[1].fallback.empty();
         return s;
+    }
+
+    TinyStatus tiny() const override {
+        std::lock_guard lock(m_mutex);
+        TinyStatus s = m_tiny;
+        for (const auto& f : m_tinyFiles) {
+            const bool pack = !f.languages.empty(), here = m_tinyHere.count(f.id) > 0;
+            if (pack) s.packs.push_back({f.id, f.languages, f.bytes, here});
+            s.allBytes += f.bytes;
+            if (here) continue;
+            s.missingBytes += f.bytes;
+            if (!pack) s.baseBytes += f.bytes;
+        }
+        if (s.inUse && s.language == "auto" && m_ready && m_heard.source && m_heard.source == m_audio.source()) {
+            s.detected = m_heard.language;
+            if (!m_heard.missing.empty() && !m_tinyHere.count(tinyPackOf(m_heard.missing))) s.missing = m_heard.missing;
+        }
+        return s;
+    }
+    void useTiny(const std::string& wanted) override {
+        const std::string language = wanted == "auto" ? wanted : tinyCode(wanted);
+        std::lock_guard lock(m_mutex);
+        if (m_task || m_quit || !tinyBaseHere() || (language != "auto" && !m_tinyHere.count(tinyPackOf(language)))) return;
+        m_tiny.inUse = true;
+        m_tiny.language = language;
+        m_tiny.step = TinyStatus::Step::Idle;
+        m_tiny.reasonKey.clear();
+        m_tinyFailed = false;
+        m_choices[int(ModelKind::Speech)] = {};
+        saveChoices();
+        restart();
+    }
+    void downloadTiny(const std::string& wanted) override {
+        const std::string language = wanted == "auto" ? wanted : tinyCode(wanted);
+        std::lock_guard lock(m_mutex);
+        const std::string id = language == "auto" ? "" : tinyPackOf(language);
+        if (language == "auto" || !id.empty()) fetchTinyFiles([&](const TinyFile& f) { return f.id == id; }, language);
+    }
+    void downloadAllTiny() override {
+        std::lock_guard lock(m_mutex);
+        fetchTinyFiles([](const TinyFile&) { return true; }, m_tiny.language);
+    }
+    void removeTiny(const std::string& packId) override {
+        std::lock_guard lock(m_mutex);
+        if (m_task || m_quit || m_paths.dataDir.empty()) return;
+        if (!packId.empty() && (!tinyKnown(packId) || (m_tiny.inUse && packId == tinyPackOf(m_tiny.language)))) return;
+        if (packId.empty() && m_tiny.inUse) { m_tiny.inUse = false; m_tiny.language = "auto"; saveChoices(); }
+        m_tiny.step = TinyStatus::Step::Idle;
+        begin([this, packId] {
+            std::error_code ec;
+            {   // um arquivo aberto não pode ser apagado
+                std::unique_lock lock(m_mutex);
+                if (m_helper) {
+                    m_testing = true;
+                    m_helper->kill();
+                    m_stopped = true;
+                    m_ready = false;
+                    m_timeline.clear();
+                }
+                m_wake.notify_all();
+                m_wake.wait(lock, [&] { return !m_helper || m_quit; });
+            }
+            if (packId.empty()) std::filesystem::remove_all(tinyFolder(), ec);
+            else for (const auto& p : {tinyFile(packId), tinyPart(packId)}) std::filesystem::remove(p, ec);
+            scanTiny();
+        });
     }
 
     bool busy() const override { std::lock_guard lock(m_mutex); return m_task != nullptr; }
     void cancelTask() override {
         std::lock_guard lock(m_mutex);
+        if (!m_task)
+            for (auto& c : m_choices) if (c.test == ModelStatus::Test::NeedsCompanion) { c.test = ModelStatus::Test::None; c.testing.clear(); c.reason.clear(); c.hint.clear(); }
         if (!m_task) return;
         m_cancel = true;
         if (m_trial) m_trial->kill();
         m_wake.notify_all();
         // Quem desenha já vê o cancelamento; a tarefa termina sozinha em seguida.
         for (auto& c : m_choices) if (c.test == ModelStatus::Test::Testing) { c.test = ModelStatus::Test::None; c.testing.clear(); }
+        if (m_tiny.step == TinyStatus::Step::Downloading || m_tiny.step == TinyStatus::Step::Testing) m_tiny.step = TinyStatus::Step::Idle;
         if (m_update.step == RuntimeStatus::Step::Checking) m_update = {};
         else if (m_update.step == RuntimeStatus::Step::Downloading || m_update.step == RuntimeStatus::Step::Testing) {
             m_update.step = RuntimeStatus::Step::Available;
@@ -299,12 +397,12 @@ private:
 
     // Um modelo que a pessoa apontou. Vazio = o padrão.
     struct Choice {
-        std::string        path;
-        ModelFile          file;
+        std::string        path, companion;   // companion: o mmproj, se o modelo precisa de um
+        ModelFile          file;               // `bytes` já com o mmproj
         bool               slow = false;
         std::string        fallback;   // por que está valendo o padrão nesta vez
         ModelStatus::Test  test = ModelStatus::Test::None;
-        std::string        testing, reason;
+        std::string        testing, reason, hint;
     };
 
     static uint64_t defaultBytes(ModelKind kind) {
@@ -325,8 +423,14 @@ private:
             const auto it = j.find(i ? "speech" : "translate");
             if (it == j.end() || !it->is_object()) continue;
             m_choices[i].path = text(*it, "path");
+            m_choices[i].companion = text(*it, "mmproj");
             m_choices[i].file.name = util::narrow(std::filesystem::path(util::widen(m_choices[i].path)).stem().wstring());
             m_choices[i].slow = it->contains("slow") && (*it)["slow"].is_boolean() && (*it)["slow"].get<bool>();
+        }
+        if (const auto it = j.find("tiny"); it != j.end() && it->is_object()) {
+            const std::string language = text(*it, "language");
+            m_tiny.language = tinyPackOf(language).empty() ? "auto" : language;
+            m_tiny.inUse = it->contains("inUse") && (*it)["inUse"].is_boolean() && (*it)["inUse"].get<bool>();
         }
         m_llama = text(j, "llama");
         if (llamaNumber(m_llama) <= llamaNumber(originalLlama())) m_llama.clear();   // o app novo já trouxe uma igual ou mais nova
@@ -335,6 +439,8 @@ private:
         if (m_paths.dataDir.empty()) return;
         nlohmann::json j = nlohmann::json::object();
         for (const int i : {0, 1}) if (!m_choices[i].path.empty()) j[i ? "speech" : "translate"] = {{"path", m_choices[i].path}, {"slow", m_choices[i].slow}};
+        if (!m_choices[1].path.empty() && !m_choices[1].companion.empty()) j["speech"]["mmproj"] = m_choices[1].companion;
+        if (m_tiny.inUse || m_tiny.language != "auto") j["tiny"] = {{"inUse", m_tiny.inUse}, {"language", m_tiny.language}};
         if (!m_llama.empty()) j["llama"] = m_llama;
         const auto file = choicesFile();
         auto tmp = file;
@@ -354,27 +460,157 @@ private:
     }
     std::string currentLlama() const { return m_llama.empty() || m_llamaFailed ? originalLlama() : m_llama; }   // com m_mutex
 
+    // --- TinyASR ---------------------------------------------------------------------------
+    static constexpr int kTinyThreads = 1;
+    std::filesystem::path tinyFolder() const { return std::filesystem::path(util::widen(m_paths.dataDir)) / L"tinyasr"; }
+    std::filesystem::path tinyFile(const std::string& id) const {
+        if (id == kTinyZip) return tinyFolder() / L"1" / L"dfiptv-tinyasr.exe";
+        const bool pack = tinyKnown(id) && !tinyKnown(id)->languages.empty();
+        return tinyFolder() / L"modelos" / util::widen(pack ? id + ".tzf" : id);
+    }
+    std::filesystem::path tinyPart(const std::string& id) const { return tinyFolder() / (id == kTinyZip ? util::widen(id) : L"modelos\\" + util::widen(id) + L".part"); }
+    const TinyFile* tinyKnown(const std::string& id) const {
+        for (const auto& f : m_tinyFiles) if (f.id == id) return &f;
+        return nullptr;
+    }
+    bool tinyBaseHere() const {   // com m_mutex
+        for (const auto& f : m_tinyFiles) if (f.languages.empty() && !m_tinyHere.count(f.id)) return false;
+        return true;
+    }
+    void loadTinyFiles() {   // na ordem em que são baixados: o programa pode nem estar publicado
+        m_tinyFiles.push_back({kTinyZip, {}, kTinyZipBytes, kTinyZipSha256});
+        for (const auto* list : {&tinyBase(), &tinyPacks()}) m_tinyFiles.insert(m_tinyFiles.end(), list->begin(), list->end());
+        if (m_paths.tinyTable.empty()) return;
+        const auto j = nlohmann::json::parse(m_paths.tinyTable, nullptr, false);
+        for (auto& f : m_tinyFiles) if (j.is_object() && j.contains(f.id)) { f.bytes = j[f.id][0].get<uint64_t>(); f.sha256 = j[f.id][1].get<std::string>(); }
+    }
+    // O que está no disco. Fora de m_mutex.
+    void scanTiny() {
+        if (m_paths.dataDir.empty()) return;
+        std::set<std::string> here;
+        uint64_t bytes = 0;
+        for (const auto& f : m_tinyFiles) {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(tinyFile(f.id), ec);
+            if (!ec) { here.insert(f.id); bytes += size; }
+        }
+        std::lock_guard lock(m_mutex);
+        m_tinyHere = std::move(here);
+        m_tiny.installedBytes = bytes;
+        if (m_tiny.inUse && (!tinyBaseHere() || (m_tiny.language != "auto" && !m_tinyHere.count(tinyPackOf(m_tiny.language))))) failTiny("subtitles.tiny.failed");
+    }
+    // Nesta vez, a fala volta ao modelo padrão. Com m_mutex.
+    void failTiny(const std::string& key) {
+        if (key == "subtitles.tiny.failed" && m_tiny.inUse) m_tinyFailed = true;
+        m_tiny.step = TinyStatus::Step::Failed;
+        m_tiny.reasonKey = key;
+        LOG_W("Legenda: " + key);
+    }
+    void fetchTinyFiles(const std::function<bool(const TinyFile&)>& wanted, const std::string& language) {   // com m_mutex
+        if (m_task || m_quit || !m_installed || m_paths.dataDir.empty()) return;
+        std::vector<TinyFile> files;
+        for (const auto& f : m_tinyFiles) if (!m_tinyHere.count(f.id) && (f.languages.empty() || wanted(f))) files.push_back(f);
+        if (files.empty()) return;
+        m_tiny.step = TinyStatus::Step::Downloading;
+        m_tiny.reasonKey.clear();
+        m_tiny.doneBytes = m_tiny.totalBytes = 0;
+        m_tiny.donePacks = m_tiny.totalPacks = 0;
+        for (const auto& f : files) { m_tiny.totalBytes += f.bytes; m_tiny.totalPacks += !f.languages.empty(); }
+        begin([this, files, language] { installTiny(files, language); });
+    }
+    std::string installTinyFile(const TinyFile& f, const std::function<void(uint64_t)>& progress) {
+        std::error_code ec;
+        const auto part = tinyPart(f.id);
+        if (f.id != kTinyZip) {
+            const std::string base = m_paths.tinyModelsUrl.empty() ? kTinyModels : m_paths.tinyModelsUrl;
+            const std::string bad = fetchTiny(base + f.id + (f.languages.empty() ? ".gz" : ".tzf.gz"), part, f.bytes, f.sha256, m_cancel, progress);
+            return bad.empty() ? installTinyModel(part, tinyFile(f.id)) : bad;
+        }
+        if (!f.bytes) return "subtitles.tiny.not_published";
+        std::filesystem::create_directories(tinyFolder(), ec);
+        const auto copy = std::filesystem::path(util::widen(m_paths.tinyDir)) / util::widen(kTinyZip);
+        if (!m_paths.tinyDir.empty() && sha256Of(copy) == f.sha256 && std::filesystem::copy_file(copy, part, std::filesystem::copy_options::overwrite_existing, ec))
+            return installTinyProgram(part, tinyFolder());
+        std::string url, bad = findTinyZip(m_paths.tinyReleasesUrl, m_cancel, url);
+        if (bad.empty()) bad = fetchTiny(url, part, f.bytes, f.sha256, m_cancel, progress);
+        return bad.empty() ? installTinyProgram(part, tinyFolder()) : bad;
+    }
+    void installTiny(const std::vector<TinyFile>& files, std::string language) {
+        std::error_code ec;
+        std::filesystem::create_directories(tinyFolder() / L"modelos", ec);
+        std::string bad;
+        uint64_t before = 0, total = 0;
+        for (const auto& f : files) total += f.bytes;
+        // Descompactados eles crescem até um terço, e o Windows precisa de alguma folga.
+        if (const auto space = std::filesystem::space(tinyFolder(), ec); ec || space.available < total + total / 2 + (300u << 20)) bad = "subtitles.tiny.disk";
+        for (const auto& f : files) {
+            if (!bad.empty() || m_cancel) break;
+            bad = installTinyFile(f, [&](uint64_t done) {
+                std::lock_guard lock(m_mutex);
+                if (!m_cancel) m_tiny.doneBytes = before + done;
+            });
+            before += f.bytes;
+            scanTiny();   // cada pacote pronto já vale
+            std::lock_guard lock(m_mutex);
+            if (bad.empty() && !m_cancel) { m_tiny.doneBytes = before; m_tiny.donePacks += !f.languages.empty(); }
+        }
+        if (bad.empty() && !m_cancel) {
+            Files p{m_paths, {}};
+            {
+                std::lock_guard lock(m_mutex);
+                m_tiny.step = TinyStatus::Step::Testing;
+                if (!m_tinyHere.count(tinyPackOf(language))) language = "auto";
+                p.useTiny(tinyFolder(), language, tinyThreads());
+            }
+            if (!passed(runTrial(p, "fala", true))) bad = "subtitles.tiny.failed";
+        }
+        std::lock_guard lock(m_mutex);
+        if (m_cancel || m_quit) return;
+        if (!bad.empty()) {
+            const bool was = m_tinyFailed;
+            failTiny(bad);
+            m_tinyFailed = was;   // o que já estava em uso continua
+            return;
+        }
+        m_tiny.step = TinyStatus::Step::Idle;
+        // O canal esperava por este pacote.
+        if (m_tiny.inUse && (m_tinyFailed || (!m_heard.missing.empty() && m_tinyHere.count(tinyPackOf(m_heard.missing))))) {
+            m_tinyFailed = false;
+            m_heard = {};
+            restart();
+        }
+    }
+    int tinyThreads() const { return m_paths.tinyThreads ? m_paths.tinyThreads : kTinyThreads; }
+
     // O que abrir agora. Com m_mutex; o disco já foi conferido por checkChoices().
-    Paths pathsNow() const {
-        Paths p = m_paths;
+    Files pathsNow() const {
+        Files p{m_paths, {}};
         const Choice &t = m_choices[int(ModelKind::Translate)], &s = m_choices[int(ModelKind::Speech)];
         if (!t.path.empty() && t.fallback.empty()) p.translateModel = t.path;
-        if (!s.path.empty() && s.fallback.empty()) p.speechModel = s.path;
+        if (!s.path.empty() && s.fallback.empty()) { p.speechModel = s.path; p.companion = s.companion; }
+        if (m_tiny.inUse && !m_tinyFailed) p.useTiny(tinyFolder(), m_tiny.language, tinyThreads());
         if (currentLlama() != originalLlama()) p.llamaServer = util::narrow((llamaFolder() / util::widen(m_llama)).wstring());
         return p;
     }
     // Os arquivos escolhidos ainda estão lá? Toca o disco, talvez um de rede: fora de m_mutex.
     void checkChoices() {
-        std::string path[2], llama;
-        { std::lock_guard lock(m_mutex); for (const int i : {0, 1}) path[i] = m_choices[i].path; llama = m_llama; }
+        std::string path[2], companion, llama;
+        { std::lock_guard lock(m_mutex); for (const int i : {0, 1}) path[i] = m_choices[i].path; companion = m_choices[1].companion; llama = m_llama; }
         for (const int i : {0, 1}) {
             if (path[i].empty()) continue;
             auto file = ModelFile::read(util::widen(path[i]));
             const bool fits = file.unfit(ModelKind(i)).empty();
+            bool heard = true;   // o mmproj ainda está lá e é dele
+            if (i && fits && file.chunkSpeech()) {
+                const auto mmproj = ModelFile::read(util::widen(companion));
+                heard = file.matches(mmproj);
+                file.bytes += mmproj.bytes;
+            }
             std::lock_guard lock(m_mutex);
             Choice& c = m_choices[i];
-            if (c.path != path[i]) continue;
-            if (fits) { if (file.name.empty()) file.name = c.file.name; c.file = std::move(file); if (c.fallback == "subtitles.model.gone") c.fallback.clear(); }
+            if (c.path != path[i] || (i && c.companion != companion)) continue;
+            if (fits && !heard) c.fallback = "subtitles.model.companion_gone";
+            else if (fits) { if (file.name.empty()) file.name = c.file.name; c.file = std::move(file); if (c.fallback == "subtitles.model.gone" || c.fallback == "subtitles.model.companion_gone") c.fallback.clear(); }
             else c.fallback = file.bytes ? "subtitles.model.failed" : "subtitles.model.gone";
         }
         std::error_code ec;
@@ -389,6 +625,10 @@ private:
         const bool memory = key == "subtitles.error.memory";
         const bool speech = detail.rfind("fala", 0) == 0, translation = detail.rfind("servidor", 0) == 0;
         bool any = false;
+        if (speech && m_tiny.inUse && !m_tinyFailed) {
+            failTiny("subtitles.tiny.failed");
+            any = true;
+        }
         for (const int i : {0, 1}) {
             Choice& c = m_choices[i];
             if (c.path.empty() || !c.fallback.empty() || (memory ? c.file.bytes <= defaultBytes(ModelKind(i)) : i ? translation : speech)) continue;
@@ -426,6 +666,7 @@ private:
         m_wake.notify_all();
     }
     void runTasks() {
+        scanTiny();
         checkChoices();
         if (!m_paths.dataDir.empty()) {   // o que sobrou de uma versão já trocada
             std::string keep;
@@ -448,14 +689,15 @@ private:
 
     // Abre tudo como na hora de usar, com `p`, e faz o teste curto. A legenda para enquanto isso:
     // os dois juntos não cabem na placa. "" ou aviso = passou; senão, uma chave de kModelReasons.
-    std::string runTrial(const Paths& p, const std::string& what) {
+    // `alongside`: este teste não usa a placa, e a legenda continua.
+    std::string runTrial(const Files& p, const std::string& what, bool alongside = false) {
         std::shared_ptr<Helper> helper;
         {
             std::unique_lock lock(m_mutex);
-            m_testing = true;
-            if (m_helper) { m_helper->kill(); m_stopped = true; m_ready = false; m_timeline.clear(); }
+            m_testing = !alongside;
+            if (m_helper && !alongside) { m_helper->kill(); m_stopped = true; m_ready = false; m_timeline.clear(); }
             m_wake.notify_all();
-            m_wake.wait(lock, [&] { return !m_helper || m_quit; });
+            m_wake.wait(lock, [&] { return !m_helper || alongside || m_quit; });
             if (m_cancel || m_quit) return {};
             helper = Helper::start(p, what);
             if (!helper) return "subtitles.model.unsupported";
@@ -487,17 +729,35 @@ private:
     }
     static bool passed(const std::string& result) { return result.empty() || result == "subtitles.model.warn_slow"; }
 
-    void testModel(ModelKind kind, const std::string& path) {
-        auto file = ModelFile::read(util::widen(path));
+    // `companion`: o mmproj que a pessoa apontou; "" = procurar na pasta do modelo.
+    void testModel(ModelKind kind, const std::string& path, std::string companion = {}) {
+        const std::filesystem::path where = util::widen(path);
+        auto file = ModelFile::read(where);
         std::string result = file.unfit(kind);
+        if (result.empty() && kind == ModelKind::Speech && file.chunkSpeech()) {
+            const bool wrong = !companion.empty() && !file.matches(ModelFile::read(util::widen(companion)));
+            if (companion.empty()) companion = util::narrow(file.findCompanion(where).wstring());
+            if (wrong || companion.empty()) {
+                std::lock_guard lock(m_mutex);
+                if (m_cancel || m_quit) return;
+                Choice& c = m_choices[int(kind)];
+                c.test = ModelStatus::Test::NeedsCompanion;
+                c.reason = wrong ? "subtitles.model.companion_wrong" : "";
+                c.hint = "mmproj-" + util::narrow(where.filename().wstring());
+                return;
+            }
+            std::error_code ec;
+            file.bytes += std::filesystem::file_size(util::widen(companion), ec);
+        }
         if (result.empty()) {
             checkChoices();
-            Paths p;
+            Files p;
             std::string what = "fala";
             {
                 std::lock_guard lock(m_mutex);
                 p = pathsNow();
                 (kind == ModelKind::Speech ? p.speechModel : p.translateModel) = path;
+                if (kind == ModelKind::Speech) p.companion = companion;
                 if (kind == ModelKind::Translate) what = m_target;
             }
             result = runTrial(p, what);
@@ -509,9 +769,11 @@ private:
         if (!passed(result)) {
             c.test = ModelStatus::Test::Rejected;
             c.reason = result;
+            c.hint.clear();
             return;
         }
-        c = {path, std::move(file), !result.empty(), {}, ModelStatus::Test::Accepted, path, {}};
+        c = {path, companion, std::move(file), !result.empty(), {}, ModelStatus::Test::Accepted, path, {}, {}};
+        if (kind == ModelKind::Speech) m_tiny.inUse = false;
         m_error.clear();
         saveChoices();
     }
@@ -527,7 +789,7 @@ private:
         const auto dir = llamaFolder() / util::widen(r.version);
         if (bad.empty()) {
             checkChoices();
-            Paths p;
+            Files p;
             std::string target;
             {
                 std::lock_guard lock(m_mutex);
@@ -536,7 +798,8 @@ private:
                 target = m_target;
             }
             p.llamaServer = util::narrow(dir.wstring());
-            const std::string result = m_cancel ? std::string() : runTrial(p, target);
+            std::string result = m_cancel ? std::string() : runTrial(p, target);
+            if (passed(result) && !p.companion.empty() && !p.tiny() && !m_cancel) result = runTrial(p, "fala");   // ela também vai ouvir
             if (!passed(result)) bad = result == "subtitles.model.memory" ? "subtitles.update.memory" : "subtitles.update.test";
         }
         std::string keep;
@@ -571,7 +834,7 @@ private:
 
     void session() {
         checkChoices();
-        Paths paths;
+        Files paths;
         { std::lock_guard lock(m_mutex); if (!wanted()) return; paths = pathsNow(); }
         std::shared_ptr<Helper> helper = Helper::start(paths);
         const auto began = Clock::now();
@@ -589,6 +852,7 @@ private:
             if (!wanted()) return;
             m_helper = helper;
             m_stopped = false;
+            m_byPhrase = !paths.companion.empty();
         }
         bool gone = false;   // com m_mutex
         std::thread reader([&] {
@@ -668,13 +932,20 @@ private:
             if (!m.ok || u.source != source || u.target != m_target || u.marks.empty()) break;   // do canal ou do idioma anterior
             const int late = int((m_audio.now() - u.marks.back().pts) / 1000);
             (u.translated ? m_stats.translateMs : m_stats.partialMs) = late;
-            if (late > (u.final ? 5000 : 3000)) {   // a placa não deu conta: melhor pular para a fala atual
+            // A placa não deu conta: melhor pular para a fala atual. O modelo de trechos já escreve mais tarde.
+            if (late > (m_byPhrase ? 8000 : u.final ? 5000 : 3000)) {
                 m_skipped = Clock::now();
                 break;
             }
             u.phrase += m_phraseBase;
             m_phraseTop = std::max(m_phraseTop, u.phrase);
             m_timeline.add(std::move(u));
+            break;
+        }
+        case Msg::Language: {
+            const auto source = m.get<unsigned>();
+            const std::string language = m.text();
+            m_heard = {source, language, m.text()};
             break;
         }
         default: break;
@@ -702,6 +973,7 @@ private:
     uint64_t                m_phraseBase = 0, m_phraseTop = 0;
     Stats                   m_stats;
     uint64_t                m_droppedPhrases = 0;
+    bool                    m_byPhrase = false;   // quem ouve é um modelo de trechos (com mmproj)
     Clock::time_point       m_skipped;   // a última vez que alguma fala ficou de fora
     mutable unsigned        m_source = 0;
     mutable Timeline        m_timeline;
@@ -712,6 +984,11 @@ private:
     bool                    m_llamaFailed = false;   // ela não abriu: nesta vez, vale a original
     RuntimeStatus           m_update;
     LlamaRelease            m_found;
+    TinyStatus              m_tiny;              // sem as contas, que tiny() faz na hora
+    std::vector<TinyFile>   m_tinyFiles;         // o programa, a base e os pacotes
+    std::set<std::string>   m_tinyHere;          // os que estão no disco
+    bool                    m_tinyFailed = false;   // ele não abriu: nesta vez, vale o padrão
+    struct { unsigned source = 0; std::string language, missing; } m_heard;   // em "auto"
     std::function<void()>   m_task;
     bool                    m_testing = false;   // um teste usa a placa: a legenda espera
     std::atomic<bool>       m_cancel = false;
@@ -731,6 +1008,7 @@ Paths installedPaths() {
     p.speechDlls = util::narrow(itemDir(dir, kAsrRuntimeId).wstring());
     p.llamaDlls = p.llamaServer = util::narrow(itemDir(dir, kLlamaRuntimeId).wstring());
     p.dataDir = util::appDataDir();
+    p.tinyDir = util::narrow((dir / L"tinyasr").wstring());
     for (const auto& item : packItems()) {
         if (item.id == kAsrModelId) p.speechModel = util::narrow((itemDir(dir, item.id) / item.file).wstring());
         if (item.id == kTranslateId) p.translateModel = util::narrow((itemDir(dir, item.id) / item.file).wstring());

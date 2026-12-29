@@ -12,7 +12,7 @@
 
 namespace dfiptv::subtitles {
 
-inline constexpr uint32_t kProtocol = 4;
+inline constexpr uint32_t kProtocol = 6;
 
 enum class Msg : uint32_t {
     Audio = 1,    // app: fonte, pts, taxa, recomeço, amostras
@@ -21,6 +21,7 @@ enum class Msg : uint32_t {
     Fail,         // auxiliar: chave de erro, detalhe técnico para o log (nunca fala nem texto)
     Phrase,       // auxiliar: PhraseUpdate
     Alive,        // auxiliar, a cada segundo: ms de áudio e número de frases descartados até agora
+    Language,     // auxiliar, com o TinyASR em "auto": fonte, idioma ouvido, e ele de novo se falta o pacote
     Tested,       // auxiliar aberto só para teste: "" ou a chave do motivo ou do aviso; depois, sai
 };
 

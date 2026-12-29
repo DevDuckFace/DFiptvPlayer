@@ -99,12 +99,28 @@ public:
 
     void setMaxColumns(int columns) { m_max = columns; }
     // `skipMs`: ignora o que foi dito até aí (já virou frase antes).
-    void reset(int64_t skipMs = INT64_MIN) { m_units.clear(); m_from = 0; m_skip = skipMs; }
+    void reset(int64_t skipMs = INT64_MIN) { m_units.clear(); m_from = m_fresh = 0; m_skip = skipMs; }
 
     // `text`: tudo o que foi reconhecido desde o último `final`; `nowMs`: até onde o áudio foi
-    // processado. Devolve as frases que acabaram de fechar e, por último, a que ainda está aberta.
-    std::vector<Piece> update(std::string_view text, int64_t nowMs, bool final) {
-        merge(text, nowMs);
+    // processado; `steady`: as palavras novas vêm várias de uma vez, faladas uma atrás da outra (o
+    // modelo de trechos fecha a frase sozinho nas pausas). Devolve as frases que acabaram de fechar e, por último, a que ainda está aberta.
+    std::vector<Piece> update(std::string_view text, int64_t nowMs, bool final, bool steady = false) {
+        // Esse modelo também muda a pontuação do que já escreveu: cortar lá atrás criaria uma frase
+        // velha, que chegaria tarde demais para a tela.
+        m_fresh = steady ? m_units.size() : 0;
+        merge(text, nowMs, steady);
+        return pieces(final);
+    }
+    // O mesmo, com palavras que já trazem a hora e não mudam mais.
+    std::vector<Piece> update(const std::vector<Unit>& units, bool final) {
+        m_fresh = m_units.size();
+        m_units = units;
+        m_from = std::min(m_from, m_units.size());
+        return pieces(final);
+    }
+
+private:
+    std::vector<Piece> pieces(bool final) {
         while (m_from < m_units.size() && m_units[m_from].start <= m_skip) ++m_from;
         std::vector<Piece> out;
         while (m_from < m_units.size()) {
@@ -118,20 +134,21 @@ public:
         return out;
     }
 
-private:
     // O reconhecimento só cresce, e só informa a hora das palavras no fim da frase. Até lá, vale
     // quando cada uma apareceu: medido em cinco idiomas, de 10 a 250 ms depois de começar.
-    void merge(std::string_view text, int64_t nowMs) {
+    void merge(std::string_view text, int64_t nowMs, bool steady) {
         std::vector<Unit> now = splitUnits(text);
         const size_t known = std::min(m_units.size(), now.size());
         for (size_t k = 0; k < known; ++k) {
             now[k].start = m_units[k].start;
             now[k].end = now[k].text == m_units[k].text ? m_units[k].end : nowMs;
         }
-        const int64_t count = int64_t(now.size() - known), from = nowMs - 250;
+        const int64_t count = int64_t(now.size() - known);
+        const int64_t from = !steady ? nowMs - 250 : known ? std::min(now[known - 1].end, nowMs - 250) : nowMs - 1000;
+        const int64_t span = steady ? nowMs - from : 240;
         for (int64_t k = 0; k < count; ++k) {
-            now[known + size_t(k)].start = from + 240 * k / count;
-            now[known + size_t(k)].end = from + 240 * (k + 1) / count;
+            now[known + size_t(k)].start = from + span * k / count;
+            now[known + size_t(k)].end = from + span * (k + 1) / count;
         }
         m_units = std::move(now);
         m_from = std::min(m_from, m_units.size());
@@ -146,6 +163,7 @@ private:
             columns += columnsOf(u.text) + (u.space && i > m_from ? 1 : 0);
             if (columns > m_max && i > m_from) return i;
             if (i + 1 == m_units.size()) break;
+            if (i + 1 < m_fresh) continue;
             const int64_t pause = gap(i + 1);
             if (columns >= 12 && endsSentence(u)) return i + 1;
             if (columns >= 20 && pause >= 700) return i + 1;
@@ -157,7 +175,7 @@ private:
 
     int               m_max;
     std::vector<Unit> m_units;
-    size_t            m_from = 0;
+    size_t            m_from = 0, m_fresh = 0;   // m_fresh: a primeira palavra que ainda não tinha vindo
     int64_t           m_skip = INT64_MIN;
 };
 

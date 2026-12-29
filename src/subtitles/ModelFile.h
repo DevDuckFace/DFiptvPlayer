@@ -20,6 +20,8 @@ struct ModelFile {
     std::string              name, architecture, chatTemplate, speechHead;
     bool                     live = false;       // fala: guarda o contexto entre um pedaço e outro
     std::vector<std::string> languages;          // "pt", "en"...; vazio = não informa
+    uint64_t                 width = 0;          // dimensão do modelo, ou aquela para a qual o mmproj escreve
+    std::string              soundType;          // mmproj: como ele ouve ("qwen3a"); "" = só imagem, ou não é um
 
     static ModelFile read(const std::filesystem::path& path) {
         ModelFile m;
@@ -29,6 +31,7 @@ struct ModelFile {
         if (ec || !m.bytes || !in.file) { m.problem = "subtitles.model.unreadable"; return m; }
         char magic[4]{};
         in.raw(magic, 4);
+        if (!std::memcmp(magic, "lmgg", 4)) { m.problem = "subtitles.model.not_gguf"; m.architecture = "whisper"; return m; }   // o formato antigo do whisper.cpp
         const auto version = in.get<uint32_t>();
         const auto tensors = in.get<uint64_t>(), keys = in.get<uint64_t>();
         if (std::memcmp(magic, "GGUF", 4) || version < 2 || version > 3 || !tensors || tensors > 1'000'000 || keys > 1'000'000) {
@@ -36,7 +39,8 @@ struct ModelFile {
             return m;
         }
         uint64_t parts = 1, align = 32;
-        bool prompts = false;
+        bool prompts = false, sound = false;
+        std::string soundType;
         for (uint64_t i = 0; i < keys && in.ok; ++i) {
             const std::string key = in.text();
             const Value v = in.value(in.get<uint32_t>());
@@ -44,12 +48,16 @@ struct ModelFile {
             else if (key == "general.name") m.name = v.text;
             else if (key == "general.languages") m.languages = v.list;
             else if (key == "general.alignment") align = std::max<uint64_t>(1, v.number);
+            else if (key == "clip.has_audio_encoder") sound = v.number != 0;
+            else if (key == "clip.audio.projector_type" || (key == "clip.projector_type" && soundType.empty())) soundType = v.text;
+            else if (key == "clip.audio.projection_dim" || key == m.architecture + ".embedding_length") m.width = v.number;
             else if (key == "tokenizer.chat_template") m.chatTemplate = v.text;
             else if (key == "split.count") parts = v.number;
             else if (key == "asr.head_type") m.speechHead = v.text;
             else if (key == "asr.encoder.cache_supported") m.live = v.number != 0;
             else if (key == "asr.rnnt.prompt_dictionary") { prompts = true; if (m.languages.empty()) m.languages = v.list; }
         }
+        if (sound) m.soundType = soundType;
         // Onde começa a última parte do modelo: se for além do fim, o arquivo chegou pela metade.
         uint64_t last = 0;
         for (uint64_t i = 0; i < tensors && in.ok; ++i) {
@@ -66,7 +74,8 @@ struct ModelFile {
         if (m.languages.empty()) {   // os que não informam no arquivo, mas publicam a lista
             std::string who = m.architecture + " " + m.name;
             std::transform(who.begin(), who.end(), who.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : c; });
-            if (who.find("hunyuan") != std::string::npos || who.find("hy-mt") != std::string::npos) m.languages = {"pt", "en", "es", "fr", "de", "it", "tr", "ru", "zh"};
+            if (m.chunkSpeech()) m.languages = {"pt", "en", "es", "fr", "de", "it", "tr", "ru", "zh"};
+            else if (who.find("hunyuan") != std::string::npos || who.find("hy-mt") != std::string::npos) m.languages = {"pt", "en", "es", "fr", "de", "it", "tr", "ru", "zh"};
             else if (who.find("plamo") != std::string::npos) m.languages = {"en", "es", "fr", "de", "it", "ru", "zh"};
         }
         for (auto& l : m.languages) {   // "pt-BR", "Portuguese"... viram "pt"
@@ -80,18 +89,54 @@ struct ModelFile {
         return m;
     }
 
-    bool speech() const { return architecture == "asr"; }
+    bool speech() const { return architecture == "asr"; }   // do NeMo-Speech.cpp
+    // Qwen3-ASR para o llama.cpp: transcreve trechos e precisa do mmproj, que é quem ouve.
+    bool chunkSpeech() const { return architecture == "qwen3vl" && chatTemplate.find("<asr_text>") != std::string::npos; }
+    bool companion() const { return architecture == "clip"; }
+    bool matches(const ModelFile& mmproj) const {
+        return chunkSpeech() && !*mmproj.problem && mmproj.companion() && mmproj.soundType == "qwen3a" && width && mmproj.width == width;
+    }
+    // Fala que o app não usa, pelo tipo que o arquivo declara.
+    bool otherSpeech() const {
+        for (const char* known : {"whisper", "parakeet", "canary", "moonshine", "voxtral", "sensevoice", "paraformer", "wav2vec", "asr"})
+            if (architecture.find(known) != std::string::npos) return !speech();
+        return false;
+    }
 
     // Serve para isto? Chave de kModelReasons, ou "".
     std::string unfit(ModelKind kind) const {
+        if (kind == ModelKind::Speech && architecture == "whisper") return "subtitles.model.other_speech";
         if (*problem) return problem;
+        if (companion()) return "subtitles.model.is_companion";
+        if (kind == ModelKind::Speech && chunkSpeech()) return "";
+        if (kind == ModelKind::Speech && architecture.find("qwen3") == 0 && otherSpeech()) return "subtitles.model.other_program";
+        if (kind == ModelKind::Speech && otherSpeech()) return "subtitles.model.other_speech";
         if (kind == ModelKind::Speech) return !speech() ? "subtitles.model.not_speech" : speechHead != "rnnt" || !live ? "subtitles.model.not_live" : "";
-        return speech() ? "subtitles.model.is_speech" : chatTemplate.empty() ? "subtitles.model.no_chat" : "";
+        return speech() || chunkSpeech() || otherSpeech() ? "subtitles.model.is_speech" : chatTemplate.empty() ? "subtitles.model.no_chat" : "";
     }
     // O que avisar sobre traduzir para `language`; "" = nada.
     std::string languageWarning(const std::string& language) const {
         if (languages.empty()) return "subtitles.model.warn_unknown";
         return std::find(languages.begin(), languages.end(), language) == languages.end() ? "subtitles.model.warn_language" : "";
+    }
+
+    // O mmproj que combina, na pasta do modelo; vazio = nenhum. O nome só escolhe quais abrir.
+    std::filesystem::path findCompanion(const std::filesystem::path& model) const {
+        std::error_code ec;
+        std::vector<std::filesystem::path> found;
+        for (std::filesystem::directory_iterator it(model.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+            const std::wstring fileName = it->path().filename().wstring();
+            if (_wcsnicmp(fileName.c_str(), L"mmproj", 6) == 0 && _wcsicmp(it->path().extension().c_str(), L".gguf") == 0) found.push_back(it->path());
+        }
+        // Entre vários, o do mesmo nome; senão, o menor, que ocupa menos a placa.
+        const std::wstring same = L"mmproj-" + model.filename().wstring();
+        std::sort(found.begin(), found.end(), [&](const auto& a, const auto& b) {
+            const bool x = _wcsicmp(a.filename().c_str(), same.c_str()) == 0, y = _wcsicmp(b.filename().c_str(), same.c_str()) == 0;
+            std::error_code e;
+            return x != y ? x : std::filesystem::file_size(a, e) < std::filesystem::file_size(b, e);
+        });
+        for (const auto& f : found) if (matches(read(f))) return f;
+        return {};
     }
 
 private:

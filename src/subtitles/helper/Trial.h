@@ -5,6 +5,7 @@
 #include "../Language.h"
 #include "Resampler.h"
 #include "Speech.h"
+#include "TinySpeech.h"
 #include "Translator.h"
 
 #include <sapi.h>
@@ -50,7 +51,7 @@ inline std::string tryTranslation(Translator& translator, const std::string& tar
 template <class T> void release(T*& p) { if (p) p->Release(); p = nullptr; }
 
 // Uma frase dita pela voz do próprio Windows, em 16 kHz, só na memória. Vazio = sem voz instalada.
-inline std::vector<float> windowsVoice() {
+inline std::vector<float> windowsVoice(std::string* language = nullptr) {
     std::vector<float> out;
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return out;
     {
@@ -64,20 +65,21 @@ inline std::vector<float> windowsVoice() {
             && SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &memory))
             && SUCCEEDED(stream->SetBaseStream(memory, SPDFID_WaveFormatEx, &format))
             && SUCCEEDED(voice->SetOutput(stream, FALSE))) {
+            const char* spoken = "en";
             const wchar_t* text = L"Good evening. The new train line opens next week, and it will take people to the city center.";
             if (SUCCEEDED(voice->GetVoice(&token)) && token) {
                 ISpDataKey* attributes = nullptr;
                 LPWSTR id = nullptr;
                 if (SUCCEEDED(token->OpenKey(L"Attributes", &attributes)) && SUCCEEDED(attributes->GetStringValue(L"Language", &id))) {
                     switch (PRIMARYLANGID(wcstoul(id, nullptr, 16))) {
-                    case LANG_PORTUGUESE: text = L"Boa noite. A nova linha de trem abre na próxima semana e vai levar as pessoas ao centro da cidade."; break;
-                    case LANG_SPANISH: text = L"Buenas noches. La nueva línea de tren abre la próxima semana y llevará a la gente al centro de la ciudad."; break;
-                    case LANG_FRENCH: text = L"Bonsoir. La nouvelle ligne de train ouvre la semaine prochaine et amènera les gens au centre de la ville."; break;
-                    case LANG_GERMAN: text = L"Guten Abend. Die neue Bahnlinie wird nächste Woche eröffnet und bringt die Menschen in die Innenstadt."; break;
-                    case LANG_ITALIAN: text = L"Buonasera. La nuova linea ferroviaria apre la prossima settimana e porterà le persone al centro della città."; break;
-                    case LANG_TURKISH: text = L"İyi akşamlar. Yeni tren hattı gelecek hafta açılıyor ve insanları şehir merkezine götürecek."; break;
-                    case LANG_RUSSIAN: text = L"Добрый вечер. Новая линия поезда откроется на следующей неделе и доставит людей в центр города."; break;
-                    case LANG_CHINESE: text = L"晚上好。新的火车线路下周开通，会把人们送到市中心。"; break;
+                    case LANG_PORTUGUESE: spoken = "pt"; text = L"Boa noite. A nova linha de trem abre na próxima semana e vai levar as pessoas ao centro da cidade."; break;
+                    case LANG_SPANISH: spoken = "es"; text = L"Buenas noches. La nueva línea de tren abre la próxima semana y llevará a la gente al centro de la ciudad."; break;
+                    case LANG_FRENCH: spoken = "fr"; text = L"Bonsoir. La nouvelle ligne de train ouvre la semaine prochaine et amènera les gens au centre de la ville."; break;
+                    case LANG_GERMAN: spoken = "de"; text = L"Guten Abend. Die neue Bahnlinie wird nächste Woche eröffnet und bringt die Menschen in die Innenstadt."; break;
+                    case LANG_ITALIAN: spoken = "it"; text = L"Buonasera. La nuova linea ferroviaria apre la prossima settimana e porterà le persone al centro della città."; break;
+                    case LANG_TURKISH: spoken = "tr"; text = L"İyi akşamlar. Yeni tren hattı gelecek hafta açılıyor ve insanları şehir merkezine götürecek."; break;
+                    case LANG_RUSSIAN: spoken = "ru"; text = L"Добрый вечер. Новая линия поезда откроется на следующей неделе и доставит людей в центр города."; break;
+                    case LANG_CHINESE: spoken = "zh"; text = L"晚上好。新的火车线路下周开通，会把人们送到市中心。"; break;
                     default: break;
                     }
                 }
@@ -85,6 +87,7 @@ inline std::vector<float> windowsVoice() {
                 release(attributes);
             }
             HGLOBAL data = nullptr;
+            if (language) *language = spoken;
             if (SUCCEEDED(voice->Speak(text, SPF_DEFAULT | SPF_IS_NOT_XML, nullptr)) && SUCCEEDED(GetHGlobalFromStream(memory, &data))) {
                 STATSTG size{};
                 memory->Stat(&size, STATFLAG_NONAME);
@@ -103,7 +106,26 @@ inline std::vector<float> windowsVoice() {
     return out;
 }
 
-inline std::string trySpeech(Speech& speech) {
+// O TinyASR acabou de ser baixado: abre o pacote e ouve alguns segundos. A voz do Windows só serve de
+// prova se for do idioma do pacote; senão, basta ele dar conta do som.
+inline std::string tryTiny(TinySpeech& speech, const std::string& language) {
+    std::string spoken;
+    auto audio = windowsVoice(&spoken);
+    const bool counts = audio.size() > size_t(Resampler::kRate) && language.substr(0, language.find('-')) == spoken;
+    audio.resize(audio.size() + size_t(4 * Resampler::kRate));
+    speech.open("");
+    speech.push(audio.data(), audio.size());
+    std::string text, current;
+    for (int i = 0; i < 1500 && (i < 10 || speech.behindMs() >= 160); ++i, Sleep(20))
+        for (Heard h; speech.next(h);) {
+            current = h.text;
+            if (h.final) { text += current + " "; current.clear(); }
+        }
+    if (speech.behindMs() >= 160 || (counts && columnsOf(text + current) < 10)) return "subtitles.model.no_answer";
+    return "";
+}
+
+inline std::string trySpeech(Ear& speech) {
     auto audio = windowsVoice();
     const bool spoke = audio.size() > size_t(Resampler::kRate);
     audio.resize(audio.size() + size_t(3 * Resampler::kRate));   // a pausa final fecha a frase
@@ -119,7 +141,7 @@ inline std::string trySpeech(Speech& speech) {
     }
     text += current;
     speech.close();
-    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count() * Resampler::kRate / double(audio.size());
+    const double took = speech.share(std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count() * Resampler::kRate / double(audio.size()));
     if (took > .8) return "subtitles.model.too_slow";   // 1 = leva para ouvir o mesmo tempo que a fala
     if (spoke && columnsOf(text) < 10) return "subtitles.model.no_answer";   // sem voz no Windows, basta ter aberto e ouvido o silêncio
     return took > .4 ? "subtitles.model.warn_slow" : "";

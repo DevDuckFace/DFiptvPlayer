@@ -23,8 +23,6 @@ std::string fileName(const std::string& path) {
     return util::narrow(std::filesystem::path(util::widen(path)).filename().wstring());
 }
 
-std::string megabytes(uint64_t bytes) { return trf("models.size", (bytes + 500'000) / 1'000'000); }
-
 // "2026-12-27" na ordem de cada idioma.
 std::string localDate(const std::string& iso) {
     if (iso.size() != 10) return iso;
@@ -60,6 +58,10 @@ void place(const char* label, bool first) {
     if (ImGui::GetContentRegionAvail().x < buttonWidth(label)) ImGui::NewLine();
 }
 
+void pickCompanion(SubtitleService& service, ModelKind kind, App& app) {
+    pickFile(app, {{tr("models.filter"), "*.gguf"}}, [&service, kind](const std::string& path) { service.chooseCompanion(kind, path); });
+}
+
 } // namespace
 
 void SubtitleModels::draw(SubtitleService& service, App& app, const char* target) {
@@ -70,19 +72,7 @@ void SubtitleModels::draw(SubtitleService& service, App& app, const char* target
     if (alert != m_alert && !alert.empty()) m_open = true;
     m_alert = alert;
 
-    // O título inteiro abre e fecha.
-    ImFont* font = fonts().medium;
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    const float h = S(30), w = ImGui::GetContentRegionAvail().x;
-    if (ImGui::InvisibleButton("modelos-abrir", ImVec2(w, h))) m_open = !m_open;
-    const bool hot = ImGui::IsItemHovered();
-    if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 c(p.x + S(6), p.y + h * 0.5f);
-    const float a = S(4), b = S(2);
-    const ImVec2 closed[3] = {{c.x - b, c.y - a}, {c.x + b, c.y}, {c.x - b, c.y + a}}, open[3] = {{c.x - a, c.y - b}, {c.x, c.y + b}, {c.x + a, c.y - b}};
-    dl->AddPolyline(m_open ? open : closed, 3, hot ? col::kText : col::kTextDim, 0, std::max(1.0f, S(1.6f)));
-    drawTextFit(dl, font, ImVec2(p.x + S(20), p.y + (h - font->FontSize) * 0.5f - S(1)), w - S(20), col::kText, tr("models.title"));
+    disclosure("modelos-abrir", tr("models.title"), &m_open);
     if (!m_open) {
         if (service.busy()) hint(tr("models.busy"));   // fechado no meio de um teste: continua à vista
         return;
@@ -93,6 +83,7 @@ void SubtitleModels::draw(SubtitleService& service, App& app, const char* target
     drawModel(service, ModelKind::Translate, app, target, busy);
     ImGui::Dummy(ImVec2(0, S(4)));
     drawModel(service, ModelKind::Speech, app, target, busy);
+    m_speech.drawInstalled(service, service.tiny(), busy);
     ImGui::Dummy(ImVec2(0, S(4)));
     drawRuntime(service, busy);
 }
@@ -102,14 +93,29 @@ void SubtitleModels::drawModel(SubtitleService& service, ModelKind kind, App& ap
     const ModelStatus m = service.model(kind);
     ImGui::PushID(static_cast<int>(kind));
     ImGui::TextUnformatted(tr(kind == ModelKind::Translate ? "models.translate" : "models.speech"));
+    if (kind == ModelKind::Speech && !m_speech.draw(service, busy)) { ImGui::PopID(); return; }
     textEllipsis(m.name.c_str(), ImGui::GetContentRegionAvail().x, col::kText);
     const bool own = !m.chosen.empty() && m.fallbackKey.empty();
-    hint((std::string(tr(own ? "models.custom" : "models.default")) + " · " + megabytes(m.bytes)).c_str());
+    hint((std::string(tr(own ? "models.custom" : "models.default")) + " · " + fileSize(m.bytes)).c_str());
+    if (own && !m.companion.empty()) {
+        hint(("mmproj: " + fileName(m.companion)).c_str());
+        hint(tr("models.mmproj_tradeoff"));
+    }
 
     if (!m.fallbackKey.empty()) note(trf(m.fallbackKey.c_str(), fileName(m.chosen)), col::kWarn);
     for (const auto& key : m.warningKeys) note(trf(key.c_str(), target), col::kWarn);
     if (m.test == Test::Testing) {
         working(trf("models.testing", fileName(m.testing)), service);
+    } else if (m.test == Test::NeedsCompanion) {
+        // O modelo serve, mas vem em dois arquivos: nada muda até a pessoa apontar o segundo.
+        note(trf("models.mmproj_needed", fileName(m.testing)), col::kText);
+        if (!m.companionHint.empty()) hint(trf("models.mmproj_hint", m.companionHint).c_str());
+        if (!m.reasonKey.empty()) note(tr(m.reasonKey.c_str()), col::kError);
+        ImGui::BeginDisabled(busy);
+        if (button(tr("models.mmproj_choose"), ButtonStyle::Primary)) pickCompanion(service, kind, app);
+        ImGui::EndDisabled();
+        place(tr("common.cancel"), false);
+        if (button(tr("common.cancel"))) service.cancelTask();
     } else {
         if (m.test == Test::Accepted && m.fallbackKey.empty()) note(tr("models.accepted"), col::kOk);
         if (m.test == Test::Rejected)
@@ -122,6 +128,10 @@ void SubtitleModels::drawModel(SubtitleService& service, ModelKind kind, App& ap
             place(tr("models.use_default"), false);
             if (button(tr("models.use_default"))) service.chooseModel(kind, "");
         }
+        if (own && !m.companion.empty()) {
+            place(tr("models.mmproj_change"), false);
+            if (button(tr("models.mmproj_change"))) pickCompanion(service, kind, app);
+        }
         ImGui::PopStyleVar();
         ImGui::EndDisabled();
     }
@@ -133,21 +143,21 @@ void SubtitleModels::drawRuntime(SubtitleService& service, bool busy) {
     const RuntimeStatus r = service.runtime();
     ImGui::PushID("llama");
     ImGui::TextUnformatted("llama.cpp");
-    hint(tr("models.llama_hint"));
+    hint(tr(r.speechToo ? "models.llama_hint_both" : "models.llama_hint"));
     const bool original = r.current == r.original;
     note(trf(original ? "models.version_original" : "models.version", r.current), col::kText);
 
     switch (r.step) {
         case Step::Checking: working(tr("models.finding"), service); break;
         case Step::Downloading:
-            note(trf("models.downloading", megabytes(r.doneBytes), megabytes(r.foundBytes)), col::kText);
+            note(trf("models.downloading", fileSize(r.doneBytes), fileSize(r.foundBytes)), col::kText);
             progressBar(r.foundBytes ? static_cast<float>(static_cast<double>(r.doneBytes) / static_cast<double>(r.foundBytes)) : 0.0f,
                         std::min(S(320), ImGui::GetContentRegionAvail().x), S(6));
             if (button(tr("common.cancel"))) service.cancelTask();
             break;
         case Step::Testing: working(trf("models.updating", r.found), service); break;
         case Step::UpToDate: note(tr("models.up_to_date"), col::kOk); break;
-        case Step::Available: note(trf("models.found", r.found, localDate(r.foundDate), megabytes(r.foundBytes)), col::kText); break;
+        case Step::Available: note(trf("models.found", r.found, localDate(r.foundDate), fileSize(r.foundBytes)), col::kText); break;
         case Step::Updated: note(trf("models.updated", r.current), col::kOk); break;
         case Step::Failed: note(std::string(tr(r.reasonKey.c_str())) + " " + tr("models.kept"), col::kError); break;
         case Step::Idle: break;

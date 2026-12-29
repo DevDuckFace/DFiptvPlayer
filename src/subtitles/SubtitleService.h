@@ -66,6 +66,8 @@ struct ModelStatus {
         Testing,    // conferindo e experimentando `testing`; a legenda para enquanto isso
         Accepted,   // o último escolhido passou e já é o `chosen`
         Rejected,   // não passou: ver reasonKey. Continua valendo o que estava
+        NeedsCompanion,   // `testing` serve, mas falta o arquivo de áudio dele (mmproj): chooseCompanion().
+                          // Com reasonKey, o que acabou de ser apontado não combina; dá para apontar outro
     };
     std::string              chosen;       // caminho escolhido e aceito; "" = padrão
     std::string              name;         // nome que o modelo em uso dá a si mesmo
@@ -74,10 +76,12 @@ struct ModelStatus {
     std::string              testing;      // caminho do último testado (Testing, Accepted ou Rejected)
     std::string              reasonKey;    // "subtitles.model.*", só em Rejected
     std::vector<std::string> warningKeys;  // "subtitles.model.warn_*": funciona, mas... (sobre o em uso)
+    std::string              companion;    // caminho do mmproj em uso com o `chosen`; "" = ele não precisa
+    std::string              companionHint;   // só em NeedsCompanion: o nome provável do arquivo que falta
     std::string              fallbackKey;  // o escolhido não pôde ser usado agora e vale o padrão. "" = tudo certo
 };
 
-// A versão do llama.cpp que traduz. A fala usa sempre a original.
+// A versão do llama.cpp que traduz. O modelo de fala padrão usa sempre a original.
 struct RuntimeStatus {
     enum class Step {
         Idle,
@@ -95,6 +99,38 @@ struct RuntimeStatus {
     std::string found, foundDate;   // "b13729", "2026-12-27"
     uint64_t    foundBytes = 0, doneBytes = 0;
     std::string reasonKey;          // "subtitles.update.*", só em Failed
+    bool        speechToo = false;  // o modelo de fala em uso também roda nela (Qwen3-ASR); o padrão, não
+};
+
+// Um pacote de idiomas do TinyASR. Cada idioma está em um pacote só.
+struct TinyPack {
+    std::string              id;          // "en-es-it-pt"
+    std::vector<std::string> languages;   // códigos: "es", "it", "pt", "zh-Hans", "uz-Cyrl", "ar-EG"...
+    uint64_t                 bytes = 0;   // do download
+    bool                     installed = false;
+};
+// O TinyASR: outra opção de fala, que roda no processador, num programa à parte (GPL-3.0). Programa
+// e pacotes são baixados à parte, só quando a pessoa pede.
+struct TinyStatus {
+    enum class Step {
+        Idle,
+        Downloading,   // doneBytes de totalBytes; em "baixar todos", também donePacks de totalPacks
+        Testing,       // conferindo se abre e transcreve
+        Failed,        // ver reasonKey. O que já foi baixado inteiro continua valendo
+    };
+    bool        inUse = false;         // a fala em uso é o TinyASR
+    std::string language = "auto";     // "auto" ou um código; o que a pessoa escolheu
+    std::vector<TinyPack> packs;       // todos, em ordem fixa
+    uint64_t    baseBytes = 0;         // programa, detector de idioma e de fala; 0 = já instalados
+    uint64_t    allBytes = 0;          // tudo, já baixado ou não
+    uint64_t    missingBytes = 0;      // o que falta para ter todos os idiomas, com a base
+    uint64_t    installedBytes = 0;    // espaço ocupado no disco
+    Step        step = Step::Idle;
+    uint64_t    doneBytes = 0, totalBytes = 0;   // deste download
+    int         donePacks = 0, totalPacks = 0;
+    std::string reasonKey;             // "subtitles.tiny.*", só em Failed
+    std::string detected;              // em "auto": o idioma do canal ouvido agora; "" = ainda não se sabe
+    std::string missing;               // em "auto": o detectado, quando o pacote dele não foi baixado
 };
 
 class SubtitleService {
@@ -144,7 +180,11 @@ public:
     //
     // Confere, abre e experimenta o arquivo em segundo plano; só troca se passar. "" volta ao padrão
     // na hora, sem teste. Caminho em UTF-8.
+    // Se o modelo precisa de um mmproj e há um que combina na mesma pasta, ele é usado sozinho.
     virtual void        chooseModel(ModelKind kind, const std::string& path) = 0;
+    // O mmproj de `testing`, em NeedsCompanion, ou outro para o `chosen` que já usa um. Combinando, o
+    // teste começa; senão, fica em NeedsCompanion com o motivo. cancelTask() desiste, e o que valia continua.
+    virtual void        chooseCompanion(ModelKind kind, const std::string& path) = 0;
     virtual ModelStatus model(ModelKind kind) const = 0;
 
     // Só estes dois usam a internet, e só quando chamados.
@@ -152,6 +192,14 @@ public:
     virtual void          downloadUpdate() = 0;   // depois de Available: baixa, confere, testa e passa a usar
     virtual void          restoreOriginal() = 0;  // na hora, sem internet
     virtual RuntimeStatus runtime() const = 0;
+
+    // TinyASR. Nada é baixado sem ser pedido. chooseModel(Speech, "") ou outro modelo de fala aceito o
+    // deixa de usar, e o que foi baixado continua no disco.
+    virtual TinyStatus tiny() const = 0;
+    virtual void useTiny(const std::string& language) = 0;       // "auto" ou um código já baixado; senão, não faz nada
+    virtual void downloadTiny(const std::string& language) = 0;  // o pacote do idioma e o que faltar da base; depois, testa. "auto" = só a base
+    virtual void downloadAllTiny() = 0;                          // só o que falta; cada pacote pronto já fica guardado
+    virtual void removeTiny(const std::string& packId) = 0;      // um pacote que não está em uso; "" = todos e a base (se em uso, volta ao padrão)
 
     virtual bool busy() const = 0;     // testando ou baixando: os pedidos acima são ignorados
     virtual void cancelTask() = 0;     // para o teste ou o download; nada muda
@@ -163,7 +211,11 @@ inline constexpr const char* kModelReasons[] = {
     "subtitles.model.not_gguf",       // não é GGUF, ou está incompleto
     "subtitles.model.split",          // um pedaço de modelo dividido em vários arquivos
     "subtitles.model.is_speech",      // escolhido para traduzir, mas é de fala
-    "subtitles.model.not_speech",     // escolhido para ouvir, mas não é de fala
+    "subtitles.model.not_speech",     // escolhido para ouvir, mas não é mesmo de fala
+    "subtitles.model.other_speech",   // é de fala, mas de um tipo que o app não usa (Whisper e outros)
+    "subtitles.model.other_program",  // Qwen3-ASR feito para o transcribe.cpp; o do ggml-org serve
+    "subtitles.model.is_companion",   // apontou o mmproj no lugar do modelo
+    "subtitles.model.companion_wrong",   // o arquivo apontado não é o mmproj deste modelo
     "subtitles.model.not_live",       // de fala, mas só transcreve arquivo inteiro
     "subtitles.model.no_chat",        // não traz o formato de conversa
     "subtitles.model.unsupported",    // o programa não conhece este modelo; atualizar pode resolver
@@ -179,6 +231,7 @@ inline constexpr const char* kModelWarnings[] = {
 };
 inline constexpr const char* kModelFallbacks[] = {
     "subtitles.model.gone",           // o arquivo não está mais lá
+    "subtitles.model.companion_gone", // o modelo está, mas o mmproj dele não
     "subtitles.model.failed",         // tinha passado, mas agora não abriu
 };
 inline constexpr const char* kUpdateReasons[] = {
@@ -188,6 +241,14 @@ inline constexpr const char* kUpdateReasons[] = {
     "subtitles.update.disk",          // sem espaço ou sem permissão
     "subtitles.update.test",          // não abriu ou não traduziu
     "subtitles.update.memory",        // sem memória de vídeo livre para testar
+};
+
+inline constexpr const char* kTinyReasons[] = {
+    "subtitles.tiny.offline",         // sem resposta, ou caiu no meio
+    "subtitles.tiny.corrupt",         // tamanho ou SHA256 não bate
+    "subtitles.tiny.disk",            // sem espaço ou sem permissão
+    "subtitles.tiny.not_published",   // o programa ainda não está nos lançamentos do app
+    "subtitles.tiny.failed",          // não abriu ou não transcreveu
 };
 
 // Caminhos em UTF-8. Se faltar algum arquivo, o estado é MissingPackage.
@@ -200,6 +261,9 @@ struct Paths {
     std::string llamaServer;      // pasta do llama-server.exe que traduz
     std::string dataDir;          // onde guardar as escolhas e as versões baixadas; "" = não guarda
     std::string releasesUrl;      // só para testes; "" = o repositório oficial
+    std::string tinyDir;          // cópia do programa do TinyASR que o instalador deixou ao lado do app; "" = nenhuma
+    std::string tinyReleasesUrl, tinyModelsUrl, tinyTable;   // só para testes; tinyTable: {"arquivo": [tamanho, "sha256"]} no lugar dos de TinyPacks.h
+    int         tinyThreads = 0;   // só para testes; 0 = o de sempre
 };
 // O pacote que o instalador põe na pasta "legendas", ao lado do app.
 Paths installedPaths();

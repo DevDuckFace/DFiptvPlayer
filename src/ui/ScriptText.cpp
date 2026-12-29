@@ -27,6 +27,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr std::size_t kMaxCached = 600;
+constexpr std::size_t kMaxLines = 40;   // linhas de legenda: a cada palavra entra uma nova
 constexpr double      kFrameBudgetMs = 8.0;
 // Altura da linha da Segoe UI em relação ao corpo; o ImGui mede fontes pela altura.
 constexpr float       kLineToEm = 2048.0f / 2724.0f;
@@ -53,14 +54,15 @@ public:
     bool ok() const { return m_brush != nullptr; }
 
     ComPtr<IDWriteTextLayout> layout(const std::wstring& text, ImFont* font, float maxW, bool wrap, ShapedText& out) {
-        return layout(text, font->FontSize, font->Ascent, font == fonts().medium || font == fonts().large, maxW, wrap, out);
+        const bool semi = font == fonts().medium || font == fonts().large;
+        return layout(text, L"Segoe UI", semi ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, font->FontSize, font->Ascent, maxW, wrap, out);
     }
 
-    ComPtr<IDWriteTextLayout> layout(const std::wstring& text, float line, float ascent, bool semi, float maxW, bool wrap, ShapedText& out) {
+    ComPtr<IDWriteTextLayout> layout(const std::wstring& text, const wchar_t* family, DWRITE_FONT_WEIGHT weight, float line, float ascent, float maxW, bool wrap,
+                                     ShapedText& out) {
         ComPtr<IDWriteTextFormat> format;
         ComPtr<IDWriteTextLayout> lay;
-        if (FAILED(m_write->CreateTextFormat(L"Segoe UI", nullptr, semi ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-                                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, line * kLineToEm, L"", &format)))
+        if (FAILED(m_write->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, line * kLineToEm, L"", &format)))
             return nullptr;
         if (FAILED(m_write->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format.Get(), 100000.0f, 100000.0f, &lay)))
             return nullptr;
@@ -90,9 +92,11 @@ public:
         return lay;
     }
 
-    bool draw(IDWriteTextLayout* lay, ShapedText& out) {
+    // Desenha em branco no bitmap comum; quem chama copia o que precisa de `alpha`.
+    bool raster(IDWriteTextLayout* lay, ShapedText& out, int& w, int& h) {
         out.pad = std::ceil(out.height > 0 ? 6.0f + out.height * 0.15f : 0.0f);
-        const int w = static_cast<int>(out.width + out.pad * 2), h = static_cast<int>(out.height + out.pad * 2);
+        w = static_cast<int>(out.width + out.pad * 2);
+        h = static_cast<int>(out.height + out.pad * 2);
         if (w > 4096 || h > 2048 || !ensureBitmap(w, h)) return false;
         const RECT rc{0, 0, w, h};
         if (FAILED(m_target->BindDC(m_dc, &rc))) return false;
@@ -102,13 +106,17 @@ public:
         m_target->DrawTextLayout(D2D1::Point2F(out.pad, out.pad), lay, m_brush.Get());
         if (FAILED(m_target->EndDraw())) return false;
         GdiFlush();
+        return true;
+    }
+    uint32_t alpha(int x, int y) const { return static_cast<const uint32_t*>(m_bits)[static_cast<std::size_t>(y) * m_w + x] >> 24; }
 
+    bool draw(IDWriteTextLayout* lay, ShapedText& out) {
+        int w = 0, h = 0;
+        if (!raster(lay, out, w, h)) return false;
         // Texto branco: a cobertura está no alfa; a cor entra na hora de desenhar.
         m_pixels.resize(static_cast<std::size_t>(w) * h);
-        for (int y = 0; y < h; ++y) {
-            const auto* src = static_cast<const uint32_t*>(m_bits) + static_cast<std::size_t>(y) * m_w;
-            for (int x = 0; x < w; ++x) m_pixels[static_cast<std::size_t>(y) * w + x] = (src[x] & 0xFF000000u) | 0x00FFFFFFu;
-        }
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) m_pixels[static_cast<std::size_t>(y) * w + x] = alpha(x, y) << 24 | 0x00FFFFFFu;
         GLuint id = 0;
         GLint previous = 0;
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
@@ -232,36 +240,72 @@ const ShapedText& shapedText(ImFont* font, const char* text, const char* end, fl
 }
 
 namespace {
-ComPtr<IDWriteTextLayout> subtitleLayout(const char* text, const char* end, float line, ShapedText& out) {
+
+struct LineEntry {
+    CaptionLine line;
+    int         lastFrame = 0;
+};
+std::unordered_map<std::string, LineEntry> g_lines;
+
+ComPtr<IDWriteTextLayout> captionLayout(const CaptionFont& font, const std::string& text, float line, ShapedText& out) {
     Renderer& r = Renderer::get();
     if (!r.ok()) return nullptr;
     const ImFont* f = fonts().medium;
-    return r.layout(util::widen(std::string(text, end)), line, line * f->Ascent / f->FontSize, true, 100000.0f, false, out);
+    const DWRITE_FONT_WEIGHT weight = !font.bold ? DWRITE_FONT_WEIGHT_NORMAL
+                                    : std::strcmp(font.family, "Segoe UI") == 0 ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD;
+    return r.layout(util::widen(text), util::widen(font.family).c_str(), weight, line, line * f->Ascent / f->FontSize, 100000.0f, false, out);
 }
+
+// O contorno: cada ponto fica com a maior cobertura num círculo de raio `r` em volta dele.
+std::vector<uint8_t> grown(const std::vector<uint8_t>& ink, int w, int h, int r) {
+    std::vector<uint8_t> out(ink.size());
+    for (int dy = -r; dy <= r; ++dy) {
+        const int reach = static_cast<int>(std::sqrt((r + 0.5f) * (r + 0.5f) - dy * dy));
+        for (int dx = -reach; dx <= reach; ++dx) {
+            const int x0 = std::max(0, dx), n = w - std::abs(dx);
+            for (int y = std::max(0, dy); y < std::min(h, h + dy); ++y) {
+                uint8_t* dst = out.data() + static_cast<std::size_t>(y) * w + x0;
+                const uint8_t* src = ink.data() + static_cast<std::size_t>(y - dy) * w + x0 - dx;
+                for (int i = 0; i < n; ++i) dst[i] = dst[i] > src[i] ? dst[i] : src[i];
+            }
+        }
+    }
+    return out;
+}
+
 } // namespace
 
-float lineWidth(float lineHeight, const char* text, const char* end) {
+float captionWidth(const CaptionFont& font, float lineHeight, const std::string& text) {
     ShapedText out;
-    return subtitleLayout(text, end, lineHeight, out) ? out.width : 0.0f;
+    return captionLayout(font, text, lineHeight, out) ? out.width : 0.0f;
 }
 
-const ShapedText& shapedLine(float lineHeight, const char* text) {
-    static const ShapedText kNone;
-    const std::string key = std::string(text) + "\x1Fs" + std::to_string(static_cast<int>(lineHeight));
-    if (auto it = g_cache.find(key); it != g_cache.end()) {
+const CaptionLine& captionLine(const CaptionFont& font, float lineHeight, const std::string& text) {
+    static const CaptionLine kNone;
+    const std::string key = text + '\x1F' + font.family + (font.bold ? "b" : "r") + (font.outline ? "o" : "") + std::to_string(static_cast<int>(lineHeight));
+    if (auto it = g_lines.find(key); it != g_lines.end()) {
         it->second.lastFrame = ImGui::GetFrameCount();
-        return it->second.shaped;
+        return it->second.line;
     }
     if (g_spentMs >= kFrameBudgetMs) return kNone;
     const double t0 = nowMs();
-    ShapedText out;
-    const auto lay = subtitleLayout(text, text + std::strlen(text), lineHeight, out);
-    const bool drawn = lay && Renderer::get().draw(lay.Get(), out);
+    ShapedText shaped;
+    CaptionLine out;
+    const auto lay = captionLayout(font, text, lineHeight, shaped);
+    if (lay && Renderer::get().raster(lay.Get(), shaped, out.w, out.h)) {
+        out.ready = true;
+        out.pad = static_cast<int>(shaped.pad);
+        out.width = static_cast<int>(shaped.width);
+        out.ink.resize(static_cast<std::size_t>(out.w) * out.h);
+        for (int y = 0; y < out.h; ++y)
+            for (int x = 0; x < out.w; ++x) out.ink[static_cast<std::size_t>(y) * out.w + x] = static_cast<uint8_t>(Renderer::get().alpha(x, y));
+        if (font.outline) out.edge = grown(out.ink, out.w, out.h, std::clamp(static_cast<int>(std::lround(lineHeight * 0.055f)), 2, 6));
+    }
     g_spentMs += nowMs() - t0;
-    if (!drawn) return kNone;
-    Entry& e = g_cache[key];
-    e = {out, ImGui::GetFrameCount()};
-    return e.shaped;
+    if (!out.ready) return kNone;
+    LineEntry& e = g_lines[key];
+    e = {std::move(out), ImGui::GetFrameCount()};
+    return e.line;
 }
 
 void drawShaped(ImDrawList* dl, const ShapedText& t, ImVec2 pos, ImU32 color) {
@@ -272,8 +316,9 @@ void drawShaped(ImDrawList* dl, const ShapedText& t, ImVec2 pos, ImU32 color) {
 
 void shapedTextNewFrame() {
     g_spentMs = 0.0;
-    if (g_cache.size() <= kMaxCached) return;
     const int frame = ImGui::GetFrameCount();
+    if (g_lines.size() > kMaxLines) std::erase_if(g_lines, [&](const auto& kv) { return frame - kv.second.lastFrame >= 120; });
+    if (g_cache.size() <= kMaxCached) return;
     std::erase_if(g_cache, [&](auto& kv) {
         if (frame - kv.second.lastFrame < 120) return false;
         const GLuint id = static_cast<GLuint>(kv.second.shaped.texture);

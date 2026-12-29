@@ -30,11 +30,13 @@ public:
     using Cancelled = std::function<bool()>;
 
     // Volta quando o modelo já está na placa.
-    Server(const std::wstring& dir, const std::wstring& model) {
+    // `mmproj`: o segundo arquivo dos modelos que ouvem; vazio = só texto. O detalhe das falhas
+    // começa por quem falhou: é assim que o app sabe qual escolha deixar de lado.
+    Server(const std::wstring& dir, const std::wstring& model, const std::wstring& mmproj = {}) : m_who(mmproj.empty() ? "servidor" : "fala, servidor") {
         WSADATA wsa;
         WSAStartup(MAKEWORD(2, 2), &wsa);
         unsigned char random[24];
-        if (BCryptGenRandom(nullptr, random, sizeof random, BCRYPT_USE_SYSTEM_PREFERRED_RNG)) throw Failure("subtitles.error.start", "servidor: sem chave");
+        if (BCryptGenRandom(nullptr, random, sizeof random, BCRYPT_USE_SYSTEM_PREFERRED_RNG)) throw Failure("subtitles.error.start", m_who + ": sem chave");
         for (const unsigned char b : random) for (const int n : {b >> 4, b & 15}) m_key += "0123456789abcdef"[n];
 
         // Fecha junto com este processo, seja como for que ele termine.
@@ -45,13 +47,13 @@ public:
 
         for (int attempt = 0; attempt < 3; ++attempt) {   // outro programa pode pegar a porta antes dele
             m_port = freePort();
-            start(dir, model);
+            start(dir, model, mmproj);
             if (waitReady()) {
                 SetPriorityClass(m_process, NORMAL_PRIORITY_CLASS);
                 return;
             }
         }
-        throw Failure("subtitles.model.unsupported", "servidor: o modelo nao abriu");
+        throw Failure("subtitles.model.unsupported", m_who + ": o modelo nao abriu");
     }
     Server(const Server&) = delete;   // vive até o fim do processo
     Server& operator=(const Server&) = delete;
@@ -61,20 +63,20 @@ public:
         int status = 0;
         const std::string answer = request(path, body, cancelled, status);
         if (cancelled()) return {};
-        if (status != 200) throw Failure("subtitles.error.crashed", std::string("servidor: ") + path + ", codigo " + std::to_string(status));
+        if (status != 200) throw Failure("subtitles.error.crashed", m_who + ": " + path + ", codigo " + std::to_string(status));
         return nlohmann::json::parse(answer, nullptr, false);
     }
 
     // O modelo continua `prompt`. Os pedaços vêm um a um: é ao falhar em enviar o próximo que o
     // servidor percebe na hora que foi cancelado; esperando a resposta inteira, ele só confere a cada segundo.
     // `finished`: false = chegou ao limite sem terminar.
-    std::string complete(const std::string& prompt, int limit, const std::vector<std::string>& stop, const Cancelled& cancelled, bool& finished) {
+    std::string complete(const nlohmann::json& prompt, int limit, const std::vector<std::string>& stop, const Cancelled& cancelled, bool& finished) {
         int status = 0;
         const std::string answer = request("/completion", {{"prompt", prompt}, {"n_predict", limit}, {"temperature", 0},
             {"cache_prompt", true}, {"stop", stop}, {"stream", true}}, cancelled, status);
         finished = false;
         if (cancelled()) return {};
-        if (status != 200) throw Failure("subtitles.error.crashed", "servidor: /completion, codigo " + std::to_string(status));
+        if (status != 200) throw Failure("subtitles.error.crashed", m_who + ": /completion, codigo " + std::to_string(status));
         std::string out;
         for (size_t at = 0; at < answer.size();) {
             const size_t end = std::min(answer.find('\n', at), answer.size());
@@ -108,9 +110,9 @@ private:
         return a;
     }
 
-    void start(const std::wstring& dir, const std::wstring& model) {
+    void start(const std::wstring& dir, const std::wstring& model, const std::wstring& mmproj) {
         // --cache-ram 0: por padrão ele guardaria até 8 GB de conversas antigas na RAM.
-        std::wstring cmd = L"\"" + dir + L"\\llama-server.exe\" -m \"" + model + L"\" --host 127.0.0.1 --port " + std::to_wstring(m_port)
+        std::wstring cmd = L"\"" + dir + L"\\llama-server.exe\" -m \"" + model + L"\"" + (mmproj.empty() ? L"" : L" --mmproj \"" + mmproj + L"\"") + L" --host 127.0.0.1 --port " + std::to_wstring(m_port)
             + L" -ngl 99 -c 1024 -b 512 -ub 512 -np 1 -t 2 -tb 2 --threads-http 2 --cache-ram 0 --load-mode none -fit off"
               L" --jinja --offline --no-slots --no-ui --log-disable";
         // A chave vai pelo ambiente, que os outros programas não veem na lista de processos. As
@@ -127,10 +129,10 @@ private:
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW((dir + L"\\llama-server.exe").c_str(), cmd.data(), nullptr, nullptr, FALSE,
                             CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, env.data(), dir.c_str(), &si, &pi))
-            throw Failure("subtitles.error.start", "servidor: nao abriu, erro " + std::to_string(GetLastError()));
+            throw Failure("subtitles.error.start", m_who + ": nao abriu, erro " + std::to_string(GetLastError()));
         if (!AssignProcessToJobObject(m_job, pi.hProcess)) {
             TerminateProcess(pi.hProcess, 1);
-            throw Failure("subtitles.error.start", "servidor: sem job");
+            throw Failure("subtitles.error.start", m_who + ": sem job");
         }
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
@@ -206,7 +208,7 @@ private:
         return {};
     }
 
-    std::string    m_key;
+    std::string    m_who, m_key;
     unsigned short m_port = 0;
     HANDLE         m_job = nullptr, m_process = nullptr;
     DWORD          m_pid = 0;

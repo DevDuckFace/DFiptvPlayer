@@ -3,6 +3,7 @@
 // As DLLs são carregadas na hora, pelo caminho do pacote: o programa abre sem elas e pode
 // dizer o que faltou.
 
+#include "../Phrases.h"
 #include "nemo_speech/asr.h"
 
 #include <windows.h>
@@ -29,9 +30,32 @@ struct Heard {
     int64_t     nowMs = 0;        // até onde o áudio foi processado, desde a abertura do fluxo
     std::string language;         // rótulo do modelo, quando há só um
     bool        final = false;    // pausa na fala: a próxima resposta começa do zero
+    std::vector<Unit> units;      // as palavras de `text` com a hora de cada uma, se ele a informa
 };
 
-class Speech {
+// Quem ouve: o Nemotron (Speech, aqui), um modelo que transcreve trechos (ChunkSpeech.h) ou o
+// TinyASR (TinySpeech.h).
+class Ear {
+public:
+    virtual ~Ear() = default;
+    virtual bool isOpen() const = 0;
+    virtual void open(const std::string& language) = 0;        // "pt-BR"... ou "auto"
+    virtual void push(const float* samples, size_t count) = 0; // 16 kHz
+    virtual bool next(Heard& out) = 0;
+    virtual void close() = 0;
+    // Descobre o idioma sozinho a cada frase e escreve várias palavras de uma vez: não há por que
+    // reabrir ao fixar o idioma, e o rótulo dele vale mesmo antes do fim da frase.
+    virtual bool byPhrase() const { return false; }
+    // Heard::language vale mais que o texto como prova do idioma.
+    virtual bool sureOfLanguage() const { return false; }
+    // As respostas chegam quando ficam prontas, não dentro de next(): é preciso perguntar mesmo sem som novo.
+    virtual bool async() const { return false; }
+    virtual uint64_t lostMs() const { return 0; }   // som que ele pulou por não dar conta
+    // Quanto do tempo da fala ele gasta para ouvi-la; `took` é o medido por fora.
+    virtual double share(double took) const { return took; }
+};
+
+class Speech : public Ear {
 public:
     // `model`: nome do arquivo, na pasta atual. As ggml já têm de estar carregadas.
     Speech(const std::wstring& dllDir, const char* model) {
@@ -66,15 +90,15 @@ public:
         config.endpointing = &pauses;
         if (const auto e = create(&config, &m_recognizer)) fail(e);
     }
-    ~Speech() {
+    ~Speech() override {
         close();
         if (m_recognizer) destroy(m_recognizer);
     }
     Speech(const Speech&) = delete;
     Speech& operator=(const Speech&) = delete;
 
-    bool isOpen() const { return m_stream != nullptr; }
-    void open(const std::string& language) {   // "pt-BR"... ou "auto"
+    bool isOpen() const override { return m_stream != nullptr; }
+    void open(const std::string& language) override {
         close();
         auto o = optionsDefault();
         o.language_code = language.c_str();
@@ -88,10 +112,10 @@ public:
         }
         if (e) fail(e);
     }
-    void push(const float* samples, size_t count) {   // 16 kHz
+    void push(const float* samples, size_t count) override {
         if (count) if (const auto e = push_(m_stream, samples, count, 16000)) fail(e);
     }
-    bool next(Heard& out) {
+    bool next(Heard& out) override {
         nemo_speech_asr_result* r = nullptr;
         if (const auto e = next_(m_stream, &r)) fail(e);
         if (!r) return false;
@@ -105,7 +129,7 @@ public:
         destroyResult(r);
         return true;
     }
-    void close() {
+    void close() override {
         if (m_stream) close_(m_stream);
         m_stream = nullptr;
     }

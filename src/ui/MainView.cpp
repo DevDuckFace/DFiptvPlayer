@@ -188,6 +188,7 @@ void MainView::draw() {
         m_modalOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         m_player->setVisible(!m_modalOpen);
         m_player->tick();
+        m_subtitleView.finish(m_app.nativeWindowHandle(), !m_modalOpen);
         return;
     }
 
@@ -231,6 +232,7 @@ void MainView::draw() {
 
     m_player->setVisible(m_section == Section::Player && !m_modalOpen);
     m_player->tick();
+    m_subtitleView.finish(m_app.nativeWindowHandle(), !m_modalOpen);
 }
 
 void MainView::handleShortcuts() {
@@ -372,7 +374,7 @@ void MainView::drawPlayer() {
     const ImVec2 area = ImGui::GetContentRegionAvail(), at = ImGui::GetCursorPos();
     const bool grid = m_player->layout() == Layout::Grid, subs = subtitlesOn();
     // Na Grade a legenda também: uma faixa de altura fixa, para os vídeos não mudarem de tamanho.
-    const float stripH = grid && subs ? SubtitleView::stripHeight(area.y) : 0.0f;
+    const float stripH = grid && subs ? m_subtitleView.stripHeight(area.y) : 0.0f;
     const float barH = S(kBarHeight), below = barH + S(8) + (stripH > 0.0f ? stripH + S(8) : 0.0f);
     const float videoH = std::max(1.0f, area.y - below);
     const ImVec2 screen = ImGui::GetCursorScreenPos();
@@ -382,12 +384,11 @@ void MainView::drawPlayer() {
         ImGui::SetCursorPos(ImVec2(at.x, at.y + videoH + S(8)));
         m_subtitleView.drawStrip(ImVec2(area.x, stripH));
     }
-    SubtitleView::Box box;
     if (!grid && subs) {
         const ImVec2 end(screen.x + area.x, screen.y + videoH);
-        box = m_subtitleView.drawOverlay(screen, end, end.y - std::max(S(12), videoH * 0.04f));
+        m_subtitleView.drawOverlay(screen, end, end.y - std::max(S(12), videoH * 0.04f));
     }
-    cutVideo(grid ? "" : m_player->selectedId(), 0, box);
+    cutVideo("", 0);
     ImGui::SetCursorPos(ImVec2(at.x, at.y + area.y - barH));
     drawControlBar(status, ImVec2(area.x, barH));
     if (closeAll) m_player->closeAll();
@@ -679,42 +680,26 @@ void MainView::drawFullscreen(const std::vector<Status>& status) {
         drawControlBar(status, ImVec2(avail.x, barH));
     }
     syncSubtitles(status);
-    SubtitleView::Box box;
     if (!m_fsId.empty() && (subtitlesOn() || *decoderNotice())) {   // sobe quando a barra aparece
         const ImVec2 o = ImGui::GetWindowPos(), end(o.x + avail.x, o.y + avail.y);
-        box = m_subtitleView.drawOverlay(o, end, bar ? end.y - barH - S(12) : end.y - avail.y * 0.05f);
+        m_subtitleView.drawOverlay(o, end, bar ? end.y - barH - S(12) : end.y - avail.y * 0.05f);
     }
     ImGui::EndChild();
-    if (!m_fsId.empty()) cutVideo(m_fsId, bar ? static_cast<int>(barH) : 0, box);
+    if (!m_fsId.empty()) cutVideo(m_fsId, bar ? static_cast<int>(barH) : 0);
 }
 
-// A janela nativa do vídeo cobre o que o ImGui desenha: sem esses pedaços, a barra e a legenda
-// aparecem embaixo dela, na própria janela, e recebem o mouse como o resto da tela.
-void MainView::cutVideo(const std::string& id, int bottom, const SubtitleView::Box& box) {
+// A janela nativa do vídeo cobre o que o ImGui desenha: sem a faixa de baixo, a barra
+// aparece embaixo dela, na própria janela, e recebe o mouse como o resto da tela.
+void MainView::cutVideo(const std::string& id, int bottom) {
     Cut want;
     RECT r{};
-    if (const HWND h = bottom > 0 || !box.empty() ? static_cast<HWND>(m_player->hwndOf(id)) : nullptr; h && GetClientRect(h, &r) && r.bottom > bottom) {
-        want = {h, r.right, r.bottom, bottom};
-        if (!box.empty()) {
-            POINT o{};   // canto do vídeo na janela principal: a caixa vem em coordenadas de tela do ImGui
-            MapWindowPoints(h, static_cast<HWND>(m_app.nativeWindowHandle()), &o, 1);
-            const ImVec2 vp = ImGui::GetMainViewport()->Pos;
-            const float edges[4] = {box.min.x - vp.x - o.x, box.min.y - vp.y - o.y, box.max.x - vp.x - o.x, box.max.y - vp.y - o.y};
-            for (int i = 0; i < 4; ++i) want.box[i] = static_cast<int>(std::lround(edges[i]));
-            want.round = static_cast<int>(box.rounding * 2.0f);
-        }
-    }
+    if (const HWND h = bottom > 0 ? static_cast<HWND>(m_player->hwndOf(id)) : nullptr; h && GetClientRect(h, &r) && r.bottom > bottom) want = {h, r.right, r.bottom, bottom};
     if (want == m_cut) return;
     const HWND old = static_cast<HWND>(m_cut.hwnd);
     if (old && old != want.hwnd && IsWindow(old) && GetParent(old) == static_cast<HWND>(m_app.nativeWindowHandle()))
         SetWindowRgn(old, nullptr, TRUE);
     if (want.hwnd) {
         HRGN region = CreateRectRgn(0, 0, want.w, want.h - want.bottom);
-        if (want.box[2] > want.box[0]) {
-            HRGN hole = CreateRoundRectRgn(want.box[0], want.box[1], want.box[2] + 1, want.box[3] + 1, want.round, want.round);
-            CombineRgn(region, region, hole, RGN_DIFF);
-            DeleteObject(hole);
-        }
         if (!SetWindowRgn(static_cast<HWND>(want.hwnd), region, TRUE)) DeleteObject(region);
     }
     m_cut = want;
@@ -784,6 +769,7 @@ const char* MainView::decoderNotice() {
 
 // Conta ao motor o que mudou e atualiza o texto da tela. Sem canais, o motor descansa.
 void MainView::syncSubtitles(const std::vector<Status>& status) {
+    m_subtitleModels.tick(*m_subtitles);
     updateDecoder();
     const std::string id = status.empty() || !subtitlesOn() ? std::string() : m_player->selectedId();
     if (const int lang = static_cast<int>(subtitleLanguage()); lang != m_subtitleSent) {
@@ -801,8 +787,10 @@ void MainView::syncSubtitles(const std::vector<Status>& status) {
     const auto it = std::find_if(status.begin(), status.end(), [&](const Status& s) { return s.id == id; });
     using Service = subtitles::SubtitleService;
     // Em tela cheia não há a barra de cima: o aviso usa o lugar da legenda.
+    std::string notice = m_fsId.empty() ? "" : decoderNotice();
+    if (notice.empty() && !id.empty()) notice = SubtitleSpeech::notice(m_subtitles->tiny());
     m_subtitleView.update(waiting ? Service::Status{Service::State::Preparing, {}} : m_subtitles->status(), m_subtitles->caption(), id, it != status.end() && it->state == VlcState::Playing,
-                          m_subtitles->stats().behind, m_fsId.empty() ? "" : decoderNotice());
+                          m_subtitles->stats().behind, notice.c_str());
 }
 
 void MainView::setSubtitles(bool on) {
@@ -856,6 +844,10 @@ void MainView::drawSubtitleConfig() {
         saveSettings();
     }
     ImGui::Dummy(ImVec2(0, 0));
+    if (m_subtitleLook.draw(m_settings.subtitleStyle)) {
+        m_subtitleView.setStyle(m_settings.subtitleStyle);
+        saveSettings();
+    }
     m_subtitleModels.draw(*m_subtitles, m_app, names[lang]);
     ImGui::EndDisabled();
     // Os controles do tema não esmaecem sozinhos: um véu da cor do cartão faz isso.
@@ -1008,6 +1000,18 @@ void MainView::loadSettings() {
             m_settings.language = word("language");
             m_settings.subtitles = word("subtitles") == "on";
             m_settings.subtitleLanguage = word("subtitleLanguage");
+            if (const auto it = j.find("subtitleStyle"); it != j.end() && it->is_object()) {
+                const auto pick = [&](const char* key, const auto& names, int fallback) {
+                    const auto v = it->find(key);
+                    return v != it->end() && v->is_string() ? SubtitleStyle::indexOf(names, v->template get<std::string>(), fallback) : fallback;
+                };
+                SubtitleStyle& style = m_settings.subtitleStyle;
+                style.font = pick("font", SubtitleStyle::kFonts, style.font);
+                style.size = pick("size", SubtitleStyle::kSizes, style.size);
+                style.color = pick("color", SubtitleStyle::kColors, style.color);
+                style.background = pick("background", SubtitleStyle::kBackgrounds, style.background);
+                if (const auto bold = it->find("bold"); bold != it->end() && bold->is_boolean()) style.bold = bold->get<bool>();
+            }
             // Versão 2: o limite antigo (padrão baixo) deixava as miniaturas lentas.
             if (number("configVersion", 1) < 2) {
                 m_settings.maxThumbs = 0;
@@ -1017,6 +1021,7 @@ void MainView::loadSettings() {
             LOG_W(std::string("config.json inválido, usando os padrões: ") + e.what());
         }
     }
+    m_subtitleView.setStyle(m_settings.subtitleStyle);
     applyLanguage();
     m_state.defaultUserAgent = m_settings.userAgent;
     m_player->setLayout(m_settings.layout == 1 ? Layout::Tabs : Layout::Grid);
@@ -1028,6 +1033,7 @@ void MainView::loadSettings() {
 }
 
 void MainView::saveSettings() const {
+    const SubtitleStyle& style = m_settings.subtitleStyle;
     const nlohmann::json j{{"configVersion", kConfigVersion},
                            {"layout", m_settings.layout},
                            {"gridQuality", m_settings.gridQuality == 2 ? "high" : m_settings.gridQuality == 1 ? "medium" : "low"},
@@ -1037,7 +1043,12 @@ void MainView::saveSettings() const {
                            {"userAgent", m_settings.userAgent},
                            {"language", m_settings.language},
                            {"subtitles", m_settings.subtitles ? "on" : "off"},
-                           {"subtitleLanguage", m_settings.subtitleLanguage}};
+                           {"subtitleLanguage", m_settings.subtitleLanguage},
+                           {"subtitleStyle", {{"font", style.family()},
+                                              {"bold", style.bold},
+                                              {"size", SubtitleStyle::kSizes[style.size]},
+                                              {"color", SubtitleStyle::kColors[style.color]},
+                                              {"background", SubtitleStyle::kBackgrounds[style.background]}}}};
     if (std::ofstream out(util::widen(settingsPath())); out) out << j.dump(2);
 }
 

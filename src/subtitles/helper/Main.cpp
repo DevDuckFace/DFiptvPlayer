@@ -9,8 +9,10 @@
 #include "../Pages.h"
 #include "../Protocol.h"
 #include "GpuMemory.h"
+#include "ChunkSpeech.h"
 #include "Resampler.h"
 #include "Speech.h"
+#include "TinySpeech.h"
 #include "Translator.h"
 #include "Trial.h"
 
@@ -135,7 +137,7 @@ private:
 // Um canal de cada vez: áudio entra, frases saem.
 class Listener {
 public:
-    Listener(Speech& speech, TranslationQueue& translations) : m_speech(speech), m_translations(translations) {}
+    Listener(Ear& speech, TranslationQueue& translations) : m_speech(speech), m_translations(translations) {}
 
     void setTarget(const std::string& language) {
         m_target = language;
@@ -168,6 +170,7 @@ public:
         }
         while (m_clock.size() > 1 && m_clock[1].first <= m_audioStart) m_clock.pop_front();
     }
+    void poll() { if (m_speech.isOpen()) drain(); }   // respostas que ficaram prontas sem som novo
 
 private:
     static constexpr int64_t kRate = Resampler::kRate, kStep = kRate * 320 / 1000;
@@ -208,17 +211,17 @@ private:
         for (Heard h; opened == m_opened && m_speech.next(h);) {
             bool changed = false;
             int64_t shownMs = 0;
-            for (const Piece& piece : m_splitter.update(withoutUnknown(h.text), h.nowMs, h.final)) {
+            for (const Piece& piece : h.units.empty() ? m_splitter.update(withoutUnknown(h.text), h.nowMs, h.final, m_speech.byPhrase()) : m_splitter.update(h.units, h.final)) {
                 if (piece.units.empty()) continue;
                 const std::string text = textOf(piece.units);
                 if (piece.final) {
-                    changed |= m_language.add(text, h.language);
+                    changed |= !m_speech.sureOfLanguage() && m_language.add(text, h.language);
                     shownMs = piece.units.back().start;
                 }
                 show(piece, text, h.language);
                 if (piece.final) ++m_phrase;
             }
-            if (!changed) continue;
+            if (!changed || m_speech.byPhrase()) continue;
             // Idioma novo: ouve de novo, já com ele fixo. Começa 4 s antes, porque sem contexto o
             // modelo perde as primeiras palavras, e no mesmo compasso, para as horas baterem.
             const int64_t shown = m_streamStart + shownMs * kRate / 1000;
@@ -242,17 +245,18 @@ private:
     void show(const Piece& piece, const std::string& text, const std::string& tag) {
         // Antes de firmar o idioma, só mostra o que claramente é de algum: canto e barulho viram
         // pedaços de palavra de idioma nenhum.
-        std::string spoken = m_language.locked().empty() ? guessLanguage(text) : m_language.locked();
-        if (spoken.empty() && piece.final && wordsIn(text) >= 4) spoken = baseLanguage(tag);
+        const bool sure = m_speech.sureOfLanguage() || !m_language.locked().empty();
+        std::string spoken = m_speech.sureOfLanguage() ? baseLanguage(tag) : m_language.locked().empty() ? guessLanguage(text) : m_language.locked();
+        if (spoken.empty() && (piece.final || m_speech.byPhrase()) && wordsIn(text) >= 4) spoken = baseLanguage(tag);
         if (spoken.empty()) return;
         m_spoken = spoken;
         // Com o idioma só presumido, o original não aparece: se fosse engano, a frase trocaria no meio.
-        const bool original = m_spoken == m_target && (!m_language.locked().empty() || m_original == m_phrase || piece.final || wordsIn(text) >= 7);
+        const bool original = m_spoken == m_target && (sure || m_original == m_phrase || piece.final || wordsIn(text) >= 7);
         if (original) m_original = m_phrase;
         if (m_original != m_phrase) {
             if (m_spoken == m_target && !piece.final) return;
             // Para traduzir, frase mais longa: pedaço solto sai errado. A tradução é que vira páginas.
-            m_splitter.setMaxColumns(m_spoken == "zh" || m_spoken == "ja" ? 72 : 120);
+            m_splitter.setMaxColumns(m_spoken == "zh" || m_spoken == "ja" || m_spoken == "yue" ? 72 : 120);
             SourcePhrase s{m_source, m_phrase, piece.final, m_spoken, m_target, text, {}};
             for (const Unit& unit : piece.units) s.pts.push_back(heardAt(unit.start));
             m_translations.add(std::move(s));
@@ -276,7 +280,7 @@ private:
         send(pack(u));
     }
 
-    Speech&                  m_speech;
+    Ear&                     m_speech;
     TranslationQueue&        m_translations;
     LanguageLock             m_language;
     PhraseSplitter           m_splitter{kMaxCaptionColumns};
@@ -291,8 +295,8 @@ private:
     std::deque<std::pair<int64_t, int64_t>> m_clock;   // amostra absoluta, pts
 };
 
-// `models`: tamanho dos dois arquivos, que vão inteiros para a placa.
-void loadGpu(const std::wstring& dir, uint64_t models) {
+// `models`: tamanho dos arquivos, que vão inteiros para a placa. `workMb`: o que mais é preciso.
+void loadGpu(const std::wstring& dir, uint64_t models, uint64_t workMb) {
     const HMODULE ggml = LoadLibraryW((dir + L"\\ggml.dll").c_str()), base = GetModuleHandleW(L"ggml-base.dll");
     const char* (*commit)();
     void (*quiet)(void (*)(int, const char*, void*), void*);
@@ -329,7 +333,7 @@ void loadGpu(const std::wstring& dir, uint64_t models) {
     if (!gpu) throw Failure("subtitles.error.gpu", "nenhuma placa com Vulkan");
     // Além dos modelos, uns 400 MB de trabalho e a sobra para o vídeo: melhor não abrir do que
     // derrubar os canais. Com os modelos padrão, dá 2800 MB.
-    if (best < models + (806ull << 20)) throw Failure("subtitles.error.memory", "livre: " + std::to_string(best >> 20) + " MB");
+    if (best < models + (workMb << 20)) throw Failure("subtitles.error.memory", "livre: " + std::to_string(best >> 20) + " MB");
 }
 
 int run(wchar_t** arg) {
@@ -343,25 +347,50 @@ int run(wchar_t** arg) {
     AddDllDirectory(arg[3]);
     std::error_code ec;
     uint64_t models = 0;
-    for (const int i : {5, 6}) if (const auto size = std::filesystem::file_size(arg[i], ec); !ec) models += size;
-    loadGpu(arg[4], models);
-    const std::filesystem::path model = arg[5];
-    // A biblioteca abre o arquivo com nome em ANSI, que aqui é UTF-8 (res\legenda.manifest, desde o
-    // Windows 10 1903). Antes disso, com o nome sem a pasta, ao menos acento na pasta não atrapalha.
-    SetCurrentDirectoryW(model.parent_path().c_str());
-    std::string file(size_t(WideCharToMultiByte(CP_ACP, 0, model.filename().c_str(), -1, nullptr, 0, nullptr, nullptr)), '\0');
-    WideCharToMultiByte(CP_ACP, 0, model.filename().c_str(), -1, file.data(), int(file.size()), nullptr, nullptr);
-    Speech speech(arg[3], file.c_str());
-    {   // aquece a placa antes de dizer que está pronta
-        const std::vector<float> silence(Resampler::kRate / 25);
-        speech.open("auto");
-        Heard h;
-        for (int i = 0; i < 75; ++i) { speech.push(silence.data(), silence.size()); while (speech.next(h)) {} }
-        speech.close();
+    // O TinyASR não usa a placa: arg[5] é o programa dele, e arg[8], "tinyasr|idioma|threads|pasta dos pacotes".
+    std::wstring tiny[3];
+    if (wcsncmp(arg[8], L"tinyasr|", 8) == 0) {
+        std::wstring rest = arg[8] + 8;
+        for (const int i : {0, 1}) { const size_t bar = rest.find(L'|'); tiny[i] = rest.substr(0, bar); rest.erase(0, bar == std::wstring::npos ? bar : bar + 1); }
+        tiny[2] = rest;
     }
-    const std::wstring trial = arg[8] ? arg[8] : L"";   // "fala", ou o idioma em que o tradutor será testado
+    const bool onCpu = !tiny[2].empty();
+    unsigned source = 0;   // o canal ouvido agora
+    const auto openTiny = [&] {
+        std::string language;
+        for (const wchar_t c : tiny[0]) language += char(c);   // só ASCII
+        return std::make_unique<TinySpeech>(arg[5], tiny[2], language, _wtoi(tiny[1].c_str()), [&](const std::string& heard, const std::string& missing) {
+            send(Packer(Msg::Language).put(source).put(heard).put(missing));
+        });
+    };
+    if (onCpu && arg[9] && arg[9] == std::wstring(L"fala")) {
+        const auto ear = openTiny();
+        send(Packer(Msg::Tested).put(tryTiny(*ear, std::filesystem::path(tiny[0]).string())));
+        ExitProcess(0);
+    }
+    for (const int i : {5, 6, 8}) if (!onCpu || i == 6) if (const auto size = std::filesystem::file_size(arg[i], ec); !ec) models += size;
+    const std::wstring companion = arg[8], trial = arg[9] ? arg[9] : L"";   // trial: "fala", ou o idioma em que o tradutor será testado
+    loadGpu(arg[4], models, onCpu ? 500 : companion.empty() ? 806 : 1000);   // medido além dos arquivos: 967 MB com o Qwen3-ASR; só a tradução, 105, mais a mesma folga
+    std::unique_ptr<Ear> ear;
+    if (onCpu) ear = openTiny();
+    else if (!companion.empty()) ear = std::make_unique<ChunkSpeech>(arg[7], arg[5], companion);
+    else {
+        const std::filesystem::path model = arg[5];
+        // A biblioteca abre o arquivo com nome em ANSI, que aqui é UTF-8 (res\legenda.manifest, desde o
+        // Windows 10 1903). Antes disso, com o nome sem a pasta, ao menos acento na pasta não atrapalha.
+        SetCurrentDirectoryW(model.parent_path().c_str());
+        std::string file(size_t(WideCharToMultiByte(CP_ACP, 0, model.filename().c_str(), -1, nullptr, 0, nullptr, nullptr)), '\0');
+        WideCharToMultiByte(CP_ACP, 0, model.filename().c_str(), -1, file.data(), int(file.size()), nullptr, nullptr);
+        ear = std::make_unique<Speech>(arg[3], file.c_str());
+        // aquece a placa antes de dizer que está pronta
+        const std::vector<float> silence(Resampler::kRate / 25);
+        ear->open("auto");
+        Heard h;
+        for (int i = 0; i < 75; ++i) { ear->push(silence.data(), silence.size()); while (ear->next(h)) {} }
+        ear->close();
+    }
     if (trial == L"fala") {
-        send(Packer(Msg::Tested).put(trySpeech(speech)));
+        send(Packer(Msg::Tested).put(trySpeech(*ear)));
         ExitProcess(0);
     }
     Translator translator(arg[7], arg[6]);
@@ -375,17 +404,20 @@ int run(wchar_t** arg) {
     send(Packer(Msg::Ready).put(kProtocol));
 
     TranslationQueue translations(translator);
-    Listener listener(speech, translations);
+    Listener listener(*ear, translations);
     std::deque<Message> queue;
     int64_t dropped = 0;
     auto alive = std::chrono::steady_clock::now();
     for (;;) {
-        for (auto& m : inbox.take(std::chrono::milliseconds(queue.empty() ? 500 : 0))) queue.push_back(std::move(m));
+        for (auto& m : inbox.take(std::chrono::milliseconds(!queue.empty() ? 0 : ear->async() ? 50 : 500))) queue.push_back(std::move(m));
         if (std::chrono::steady_clock::now() - alive > std::chrono::seconds(1)) {
             alive = std::chrono::steady_clock::now();
-            send(Packer(Msg::Alive).put(uint64_t(dropped)).put(translations.dropped()));
+            send(Packer(Msg::Alive).put(uint64_t(dropped) + ear->lostMs()).put(translations.dropped()));
         }
-        if (queue.empty()) continue;
+        if (queue.empty()) {
+            if (ear->async()) listener.poll();
+            continue;
+        }
         Message m = std::move(queue.front());
         queue.pop_front();
         if (m.type == Msg::Target) listener.setTarget(m.text());
@@ -407,6 +439,7 @@ int run(wchar_t** arg) {
             continue;
         }
         b.restart |= std::exchange(skipped, false);
+        source = b.source;
         listener.hear(b);
     }
 }
@@ -414,7 +447,7 @@ int run(wchar_t** arg) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 8) return 2;
+    if (argc < 9) return 2;
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     try {
         return run(argv);

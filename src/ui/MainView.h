@@ -8,6 +8,7 @@
 #include "ui/FavoritesView.h"
 #include "subtitles/SubtitleService.h"
 #include "ui/PlaylistPanel.h"
+#include "ui/SubtitleLook.h"
 #include "ui/SubtitleModels.h"
 #include "ui/SubtitleView.h"
 
@@ -47,6 +48,7 @@ private:
         std::string language;          // "" = o do Windows
         bool        subtitles = false;
         std::string subtitleLanguage;  // "" = o do app
+        SubtitleStyle subtitleStyle;
     };
 
     void drawSidebar(float width, bool compact);
@@ -57,8 +59,7 @@ private:
     // Barra única do canal selecionado: fixa embaixo dos vídeos e, em tela cheia, só com o mouse em movimento.
     void drawControlBar(const std::vector<Status>& status, ImVec2 size);
     void drawFullscreen(const std::vector<Status>& status);
-    // Tira da janela do vídeo a faixa de baixo e a caixa da legenda; sem elas, a janela fica inteira.
-    void cutVideo(const std::string& id, int bottom, const SubtitleView::Box& box = {});
+    void cutVideo(const std::string& id, int bottom);   // tira da janela do vídeo a faixa de baixo; com 0, ela fica inteira
     // Legendas automáticas.
     void syncSubtitles(const std::vector<Status>& status);   // canal, idioma e texto do momento
     bool subtitlesOn() const;                                // ligadas e instaladas
@@ -106,13 +107,14 @@ private:
     double                               m_fsBarUntil = 0.0; // a barra fica até este instante
     struct Cut {
         void* hwnd = nullptr;
-        int w = 0, h = 0, bottom = 0, box[4] = {}, round = 0;
+        int w = 0, h = 0, bottom = 0;
         bool operator==(const Cut&) const = default;
     };
     Cut                                  m_cut;              // recorte aplicado agora
     std::unique_ptr<subtitles::SubtitleService> m_subtitles;
     SubtitleView                         m_subtitleView;
     SubtitleModels                       m_subtitleModels;
+    SubtitleLook                         m_subtitleLook;
     int                                  m_subtitleSent = -1;        // idioma informado ao motor
     double                               m_decoderAt = 0.0;          // quando passar para a placa ou para o processador
     enum class Notice { None, ToCpu, ToGpu };

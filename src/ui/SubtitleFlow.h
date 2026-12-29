@@ -1,5 +1,5 @@
 #pragma once
-// Legenda corrida da faixa da Grade: duas linhas que enchem até o fim, uma depois da outra.
+// Legenda corrida: duas linhas que enchem até o fim, uma depois da outra.
 // O que já foi escrito não troca de linha: com as duas cheias, a de baixo sobe uma vez e a
 // próxima começa embaixo. Só lógica: sem ImGui e sem relógio próprio. Horas em segundos.
 
@@ -37,7 +37,8 @@ public:
     }
 
     void step(double now, float maxW, const Text& t) {
-        if (maxW != m_maxW && m_maxW > 0.0f) refill();
+        if (m_stale || (maxW != m_maxW && m_maxW > 0.0f)) refill();
+        m_stale = false;
         m_maxW = maxW;
         while (!m_queue.empty()) {
             if (!place(m_queue.front(), now, t)) return;   // espera a hora de subir
@@ -48,6 +49,8 @@ public:
         // Acabou a fala: fica o tempo de ler e some.
         if (m_quiet && !m_lines.empty() && now >= std::max(m_quietAt + 1.2, m_lines.back().grownAt + readTime(m_lines.back().text))) clear();
     }
+
+    void relayout() { m_stale = true; }   // as letras mudaram de largura: arruma de novo o que está na tela
 
     struct Line {
         std::string text;
@@ -199,7 +202,7 @@ private:
     std::deque<Phrase> m_queue;    // a primeira é a que está entrando
     float              m_maxW = 0.0f;
     int                m_scrolls = 0;
-    bool               m_quiet = false, m_waiting = false;
+    bool               m_quiet = false, m_waiting = false, m_stale = false;
     double             m_quietAt = 0.0, m_waitedAt = 0.0;
 };
 

@@ -567,6 +567,21 @@ void subtitle(const char* text) {
     ImGui::PopFont();
 }
 
+void disclosure(const char* id, const char* title, bool* open) {
+    ImFont* font = fonts().medium;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float h = S(30), w = ImGui::GetContentRegionAvail().x;
+    if (ImGui::InvisibleButton(id, ImVec2(w, h))) *open = !*open;
+    const bool hot = ImGui::IsItemHovered();
+    if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 c(p.x + S(6), p.y + h * 0.5f);
+    const float a = S(4), b = S(2);
+    const ImVec2 right[3] = {{c.x - b, c.y - a}, {c.x + b, c.y}, {c.x - b, c.y + a}}, down[3] = {{c.x - a, c.y - b}, {c.x, c.y + b}, {c.x + a, c.y - b}};
+    dl->AddPolyline(*open ? down : right, 3, hot ? col::kText : col::kTextDim, 0, std::max(1.0f, S(1.6f)));
+    drawTextFit(dl, font, ImVec2(p.x + S(20), p.y + (h - font->FontSize) * 0.5f - S(1)), w - S(20), col::kText, title);
+}
+
 void hint(const char* text) {
     ImGui::PushFont(fonts().small_);
     ImGui::PushStyleColor(ImGuiCol_Text, toVec4(col::kTextDim));
