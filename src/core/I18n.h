@@ -17,6 +17,7 @@
 #include <initializer_list>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace dfiptv::i18n {
 
@@ -48,6 +49,16 @@ std::string number(uint64_t n);              // 11.543 / 11,543 / 11 543
 
 template <class... A> std::string msg(const char* key, const A&... args) { return encode(key, {Arg(args)...}); }
 template <class... A> std::string trf(const char* key, const A&... args) { return text(msg(key, args...)); }
+
+// Qualquer idioma ("ka", "yue"), pelo nome no idioma do app: vem da ICU do Windows; sem ela, o nome
+// nativo, também do Windows. Pode ter letras fora de allText(): desenhe com as funções de Theme.h.
+std::string languageName(const std::string& code);    // para o meio da frase: "georgiano"
+std::string languageTitle(const std::string& code);   // para listas: "Georgiano"
+std::string nativeLanguageName(const std::string& code);
+std::string capitalized(const std::string& s);        // a primeira letra, pelas regras do idioma do app
+// Busca pelo nome no idioma do app, pelo nativo ou pelo código, sem ligar para acento e maiúscula.
+bool        languageMatches(const std::string& code, const std::string& search);
+void        sortByName(std::vector<std::string>& codes);
 
 // Todos os textos de um idioma, em sequência: define que letras a fonte precisa ter.
 const std::string& allText(Lang lang);

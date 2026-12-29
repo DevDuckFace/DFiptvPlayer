@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -187,6 +188,109 @@ const std::string& allText(Lang lang) {
         return out;
     }();
     return all[static_cast<std::size_t>(lang)];
+}
+
+// ---------------------------------------------------------------------------
+// Nomes de idiomas
+// ---------------------------------------------------------------------------
+namespace {
+
+std::wstring wide(const std::string& s) {
+    std::wstring w(static_cast<std::size_t>(MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0)), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), static_cast<int>(w.size()));
+    return w;
+}
+std::string utf8(const wchar_t* w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<std::size_t>(n > 0 ? n : 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    s.pop_back();
+    return s;
+}
+
+// int32_t uloc_getDisplayName(locale, inLocale, UChar* out, int32_t capacity, UErrorCode*)
+using DisplayLanguage = int32_t(__cdecl*)(const char*, const char*, wchar_t*, int32_t, int*);
+DisplayLanguage icu() {
+    static const DisplayLanguage f = []() -> DisplayLanguage {
+        for (const wchar_t* dll : {L"icu.dll", L"icuuc.dll"})   // a segunda é a do Windows 10 mais antigo
+            if (const HMODULE m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+                if (const auto p = GetProcAddress(m, "uloc_getDisplayName")) return reinterpret_cast<DisplayLanguage>(reinterpret_cast<void*>(p));
+        return nullptr;
+    }();
+    return f;
+}
+
+// Os códigos do TinyASR que não são os do Windows.
+struct Variant { std::string code; const char* detail = nullptr; };   // detail: chave do que vai entre parênteses
+Variant known(const std::string& c) {
+    if (c == "sr_latn") return {"sr-Latn"};
+    if (c == "no-Nynorsk") return {"nn"};
+    if (c == "ar-Levantine") return {"ar", "tiny.levant"};
+    if (c == "ar-Gulf") return {"ar", "tiny.gulf"};
+    if (c == "ku-Kurmanji") return {"ku", "tiny.kurmanji"};
+    if (c == "ku-Sorani") return {"ku", "tiny.sorani"};
+    return {c};
+}
+
+std::wstring appLocale() { return wide(code(language())); }
+
+} // namespace
+
+std::string nativeLanguageName(const std::string& c) {
+    wchar_t name[128]{};
+    if (GetLocaleInfoEx(wide(known(c).code).c_str(), LOCALE_SNATIVELANGUAGENAME, name, 128) > 1) return utf8(name);
+    return c;
+}
+
+std::string languageName(const std::string& c) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::string> cache;
+    const std::string key = std::string(code(language())) + ' ' + c;
+    std::lock_guard lock(mutex);
+    if (const auto it = cache.find(key); it != cache.end()) return it->second;
+    const Variant v = known(c);
+    std::string out;
+    if (const auto display = icu()) {
+        wchar_t name[128]{};
+        int error = 0;   // até 0 é sucesso; a ICU devolve o próprio código quando não conhece o idioma
+        const int32_t n = display(v.code.c_str(), code(language()), name, 127, &error);
+        if (error <= 0 && n > 0 && n < 127) out = utf8(name);
+    }
+    if (out.empty() || out == v.code) out = nativeLanguageName(c);
+    if (v.detail) out += language() == Lang::Zh ? std::string("（") + tr(v.detail) + "）" : std::string(" (") + tr(v.detail) + ")";
+    return cache[key] = out;
+}
+
+std::string capitalized(const std::string& s) {
+    std::wstring w = wide(s);
+    if (w.empty()) return s;
+    wchar_t up[4]{};
+    if (LCMapStringEx(appLocale().c_str(), LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING, w.data(), 1, up, 3, nullptr, nullptr, 0) == 1) w[0] = up[0];
+    return utf8(w.c_str());
+}
+
+std::string languageTitle(const std::string& c) { return capitalized(languageName(c)); }
+
+bool languageMatches(const std::string& c, const std::string& search) {
+    const auto first = search.find_first_not_of(' ');
+    if (first == std::string::npos) return true;
+    const std::wstring needle = wide(search.substr(first, search.find_last_not_of(' ') - first + 1));
+    const auto in = [&](const std::string& text) {
+        const std::wstring hay = wide(text);
+        return FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | LINGUISTIC_IGNORECASE | LINGUISTIC_IGNOREDIACRITIC, hay.data(), static_cast<int>(hay.size()),
+                               needle.data(), static_cast<int>(needle.size()), nullptr, nullptr, nullptr, 0) >= 0;
+    };
+    return search == c || in(languageName(c)) || in(nativeLanguageName(c));
+}
+
+void sortByName(std::vector<std::string>& codes) {
+    std::vector<std::pair<std::wstring, std::string>> rows;
+    for (const auto& c : codes) rows.emplace_back(wide(languageName(c)), c);
+    const std::wstring locale = appLocale();
+    std::sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
+        return CompareStringEx(locale.c_str(), LINGUISTIC_IGNORECASE, a.first.c_str(), -1, b.first.c_str(), -1, nullptr, nullptr, 0) == CSTR_LESS_THAN;
+    });
+    for (std::size_t i = 0; i < codes.size(); ++i) codes[i] = std::move(rows[i].second);
 }
 
 } // namespace dfiptv::i18n
