@@ -1,5 +1,9 @@
 # DFiptvPlayer
 
+
+https://github.com/user-attachments/assets/3aa8cdc7-b55a-4bb1-8e8a-613348ea808d
+
+
 IPTV player for Windows 10 and 11 (64-bit). Version 1.10.0.
 
 - **Playlists:** as many M3U/M3U8 lists as you like, from an address or a file, for TV or radio, sorted by category.
