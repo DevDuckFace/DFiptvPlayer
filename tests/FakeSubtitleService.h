@@ -29,8 +29,8 @@ public:
         int         gapMs = 800;         // silêncio entre frases
         std::function<int64_t()> nowMs;  // vazio = relógio do sistema
         // Modelos: o nome do arquivo decide. "not_gguf.gguf" é recusado com subtitles.model.not_gguf,
-        // "warn_slow.gguf" passa com o aviso, "gone.gguf" passa e some; qualquer outro passa.
-        // "needs_companion.gguf" pede o mmproj: "companion_wrong.gguf" não combina, qualquer outro sim.
+        // "no_audio.gguf", com subtitles.model.no_audio; "gone.gguf" passa e some; qualquer outro passa.
+        // "needs_companion.gguf" abre e pede o mmproj; "nemo.gguf" nunca usa um; "companion_wrong.gguf" está estragado, qualquer outro serve.
         // "with_companion.gguf" acha o mmproj sozinho.
         int         testMs = 2500;
         std::string updateFound = "b13729";   // "" = já está na mais nova
@@ -42,6 +42,7 @@ public:
         int         tinyPackMs = 1500;        // cada pacote
         std::string tinyDetects = "en";       // "auto": o que o canal fala, tinyDetectMs depois de ligar ou trocar de canal
         int         tinyDetectMs = 3000;
+        bool        tinyBroken = false;       // em uso, não abre: prepareMs depois de ligar, o padrão assume
     };
 
     FakeSubtitleService() : FakeSubtitleService(Options{}) {}
@@ -55,6 +56,13 @@ public:
         restart();
     }
     bool enabled() const override { std::lock_guard lock(m_mutex); return m_enabled; }
+
+    void setCaptureSound(const CaptureSound& sound) override {
+        std::lock_guard lock(m_mutex);
+        m_sound = sound;
+        m_sound.volume = std::clamp(sound.volume, kCaptureVolumeMin, kCaptureVolumeMax);
+    }
+    CaptureSound captureSound() const override { std::lock_guard lock(m_mutex); return m_sound; }
 
     void setTargetLanguage(const std::string& code) override {
         std::lock_guard lock(m_mutex);
@@ -132,13 +140,6 @@ public:
         m_companion.clear();
         if (path.empty()) { m = defaultModel(kind); if (kind == ModelKind::Speech) m_tiny.inUse = false; return; }
         if (stemOf(path) == "with_companion") m_companion = path.substr(0, path.size() - stemOf(path).size() - 5) + "mmproj-with_companion.gguf";
-        if (stemOf(path) == "needs_companion") {
-            m.test = ModelStatus::Test::NeedsCompanion;
-            m.testing = path;
-            m.reasonKey.clear();
-            m.companionHint = "mmproj-needs_companion.gguf";
-            return;
-        }
         m.test = ModelStatus::Test::Testing;
         m.testing = path;
         m.reasonKey.clear();
@@ -148,7 +149,7 @@ public:
         std::lock_guard lock(m_mutex);
         advance();
         ModelStatus& m = m_models[int(kind)];
-        if (m_task != Task::None || path.empty() || (m.test != ModelStatus::Test::NeedsCompanion && m.companion.empty())) return;
+        if (m_task != Task::None || path.empty() || (m.test != ModelStatus::Test::NeedsCompanion && !m.takesCompanion)) return;
         if (m.test != ModelStatus::Test::NeedsCompanion) m.testing = m.chosen;
         if (stemOf(path) == "companion_wrong") { m.test = ModelStatus::Test::NeedsCompanion; m.reasonKey = "subtitles.model.companion_wrong"; return; }
         m_companion = path;
@@ -182,7 +183,7 @@ public:
         std::lock_guard lock(m_mutex);
         advance();
         RuntimeStatus r = m_runtime;
-        r.speechToo = !m_models[1].companion.empty() && m_models[1].fallbackKey.empty();
+        r.speechToo = m_models[1].takesCompanion && m_models[1].fallbackKey.empty();
         return r;
     }
 
@@ -190,6 +191,8 @@ public:
         std::lock_guard lock(m_mutex);
         advance();
         TinyStatus s = m_tiny;
+        s.active = s.inUse && !tinyDown();
+        if (s.inUse && !s.active) { s.step = TinyStatus::Step::Failed; s.reasonKey = "subtitles.tiny.failed"; }
         if (!m_tinyBase) s.baseBytes = kBase;
         s.allBytes = kBase;
         s.missingBytes = s.baseBytes;
@@ -266,8 +269,10 @@ private:
         for (const auto& f : tinyPacks()) for (const auto& l : f.languages) if (l == language) return f.id;
         return {};
     }
-    // Com m_mutex. Em "auto", o canal já foi reconhecido?
-    bool tinyHeard() const { return m_enabled && m_tiny.inUse && m_tiny.language == "auto" && now() - std::max(m_startedAt, m_enabledAt + m_o.prepareMs) >= m_o.tinyDetectMs; }
+    // Com m_mutex.
+    bool tinyDown() const { return m_o.tinyBroken && m_enabled && m_tiny.inUse && now() - m_enabledAt >= m_o.prepareMs; }
+    // Em "auto", o canal já foi reconhecido?
+    bool tinyHeard() const { return m_enabled && !tinyDown() && m_tiny.inUse && m_tiny.language == "auto" && now() - std::max(m_startedAt, m_enabledAt + m_o.prepareMs) >= m_o.tinyDetectMs; }
     bool tinyMissing() const { return tinyHeard() && !m_have.count(packOf(m_o.tinyDetects)); }
     void fetch(std::vector<std::string> ids) {
         advance();
@@ -349,15 +354,15 @@ private:
         const std::string key = "subtitles.model." + stem;
         const auto among = [&](const auto& keys) { return std::find(std::begin(keys), std::end(keys), key) != std::end(keys); };
         if (among(kModelReasons)) { m.test = Test::Rejected; m.reasonKey = key; return; }
+        if (stem == "needs_companion" && m_companion.empty()) { m.test = Test::NeedsCompanion; m.companionHint = "mmproj-needs_companion.gguf"; return; }
         m.test = Test::Accepted;
         if (kind == ModelKind::Speech) m_tiny.inUse = false;
         m.chosen = m.testing;
         m.companion = m_companion;
+        m.takesCompanion = kind == ModelKind::Speech && stem != "nemo" && (!among(kModelFallbacks) || stem == "companion_gone");
         m.name = stem;
         m.bytes = 573126848;
-        m.warningKeys.clear();
         m.fallbackKey.clear();
-        if (among(kModelWarnings)) m.warningKeys = {key};
         if (among(kModelFallbacks)) { m.fallbackKey = key; m.name = defaultModel(kind).name; m.bytes = defaultModel(kind).bytes; }
     }
 
@@ -432,6 +437,7 @@ private:
     Options            m_o;
     bool               m_enabled = false;
     std::string        m_target = "pt";
+    CaptureSound       m_sound;
     unsigned           m_source = 0;
     mutable unsigned   m_heard = 0;
     mutable int64_t    m_enabledAt = 0;

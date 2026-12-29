@@ -1,5 +1,7 @@
 // Contrato da SubtitleService, conferido na versão de mentira.
 #include "FakeSubtitleService.h"
+#include "subtitles/Answer.h"
+#include "subtitles/CaptureFilter.h"
 #include "subtitles/ModelFile.h"
 #include "subtitles/SpeechCutter.h"
 #include "subtitles/Language.h"
@@ -8,7 +10,9 @@
 #include "subtitles/Protocol.h"
 #include "subtitles/TinyText.h"
 
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include <set>
 
 using namespace dfiptv::subtitles;
@@ -108,7 +112,7 @@ static void testTinyFake() {
     CHECK(s.busy());
     t += 500;
     s.useTiny("zh");
-    CHECK(s.tiny().inUse && s.tiny().language == "zh-Hans");
+    CHECK(s.tiny().inUse && s.tiny().active && s.tiny().language == "zh-Hans");
     o.tinyInstalled.clear();
     FakeSubtitleService b(o);   // só a base: "auto" já vale
     b.downloadTiny("auto");
@@ -129,7 +133,20 @@ static void testTinyFake() {
     t += 500;
     CHECK(s.tiny().step == TinyStatus::Step::Idle && s.tiny().missing.empty() && !s.busy());
     s.chooseModel(ModelKind::Speech, "");
-    CHECK(!s.tiny().inUse);
+    CHECK(!s.tiny().inUse && !s.tiny().active);
+    o.tinyInstalled = {"fr-de"};
+    o.tinyBroken = true;   // continua sendo a escolha, mas quem ouve é o padrão
+    FakeSubtitleService d(o);
+    d.setSource(1);
+    d.useTiny("auto");
+    d.setEnabled(true);
+    t += 500;
+    CHECK(d.tiny().inUse && d.tiny().active);
+    t += 4000;
+    CHECK(d.tiny().inUse && !d.tiny().active && d.tiny().reasonKey == "subtitles.tiny.failed" && d.tiny().missing.empty());
+    CHECK(d.status().state == SubtitleService::State::Listening);
+    d.setEnabled(false);   // religar tenta o TinyASR de novo
+    CHECK(d.tiny().active);
 }
 
 static void testPhrases() {
@@ -364,53 +381,53 @@ static void testModelFile() {
         { std::ofstream(file, std::ios::binary | std::ios::trunc) << bytes; }
         return ModelFile::read(file);
     };
+    const auto put = [&](const wchar_t* name, const std::string& bytes) { std::ofstream(dir / name, std::ios::binary | std::ios::trunc) << bytes; };
     const auto chat = GgufMaker().text("general.architecture", "llama").text("general.name", "Meu").text("tokenizer.chat_template", "{{x}}")
                           .list("tokenizer.ggml.tokens", {"a", "b"}).list("general.languages", {"en", "Portuguese"});
     auto m = read(chat.make());
-    CHECK(m.unfit(ModelKind::Translate).empty() && m.name == "Meu" && m.bytes == fs::file_size(file));
-    CHECK(m.languageWarning("pt").empty() && m.languageWarning("ru") == "subtitles.model.warn_language");
-    CHECK(m.unfit(ModelKind::Speech) == "subtitles.model.not_speech");
-    CHECK(read(GgufMaker(chat).num("split.count", 3).make()).unfit(ModelKind::Translate) == "subtitles.model.split");
-    CHECK(read(GgufMaker().text("general.architecture", "llama").make()).unfit(ModelKind::Translate) == "subtitles.model.no_chat");
-    CHECK(read(GgufMaker().text("general.architecture", "llama").text("tokenizer.chat_template", "x").make()).languageWarning("pt") == "subtitles.model.warn_unknown");
-    CHECK(read(GgufMaker().text("general.architecture", "plamo3").text("tokenizer.chat_template", "x").make()).languageWarning("pt") == "subtitles.model.warn_language");
-
-    const auto speech = GgufMaker().text("general.architecture", "asr").text("asr.head_type", "rnnt").num("asr.encoder.cache_supported", 1);
-    CHECK(read(speech.make()).unfit(ModelKind::Speech).empty() && read(speech.make()).languages == std::vector<std::string>{"en"});
-    CHECK(read(speech.make()).unfit(ModelKind::Translate) == "subtitles.model.is_speech");
-    CHECK(read(GgufMaker(speech).list("asr.rnnt.prompt_dictionary", {"pt-BR:12", "en:0"}).make()).languageWarning("pt").empty());
-    CHECK(read(GgufMaker().text("general.architecture", "asr").text("asr.head_type", "tdt").num("asr.encoder.cache_supported", 1).make()).unfit(ModelKind::Speech) == "subtitles.model.not_live");
-    CHECK(read(GgufMaker().text("general.architecture", "asr").text("asr.head_type", "rnnt").make()).unfit(ModelKind::Speech) == "subtitles.model.not_live");
+    CHECK(m.unfit().empty() && m.name == "Meu" && m.bytes == fs::file_size(file));
+    // Nenhum tipo é recusado aqui: quem decide é quem abre o modelo.
+    for (const char* kind : {"llama", "whisper", "qwen3_asr", "asr", "inventado"}) CHECK(read(GgufMaker().text("general.architecture", kind).make()).unfit().empty());
+    CHECK(!read(GgufMaker().text("general.architecture", "asr").make()).onLlama() && read(GgufMaker().text("general.architecture", "whisper").make()).onLlama() && !ModelFile{}.onLlama());
+    CHECK(read("lmgg antigo").unfit() == "subtitles.model.not_gguf");
+    {   // dividido: vale o tamanho de todas as partes, e faltar uma é estar incompleto
+        const auto part = GgufMaker(chat).num("split.count", 2).make();
+        put(L"парт-00001-of-00002.gguf", part);
+        CHECK(ModelFile::read(dir / L"парт-00001-of-00002.gguf").unfit() == "subtitles.model.not_gguf");
+        put(L"парт-00002-of-00002.gguf", "resto");
+        m = ModelFile::read(dir / L"парт-00001-of-00002.gguf");
+        CHECK(m.unfit().empty() && m.bytes == part.size() + 5 && ModelFile::partsOf(file).size() == 1);
+    }
 
     // Qwen3-ASR e o arquivo que ouve por ele.
     const auto qwen = GgufMaker().text("general.architecture", "qwen3vl").text("tokenizer.chat_template", "...<asr_text>...").num("qwen3vl.embedding_length", 2048);
     const auto mmproj = GgufMaker().text("general.architecture", "clip").num("clip.has_audio_encoder", 1).text("clip.audio.projector_type", "qwen3a");
     m = read(qwen.make());
-    CHECK(m.unfit(ModelKind::Speech).empty() && m.chunkSpeech() && m.languageWarning("tr").empty() && m.unfit(ModelKind::Translate) == "subtitles.model.is_speech");
-    CHECK(read(GgufMaker().text("general.architecture", "qwen3vl").text("tokenizer.chat_template", "x").make()).unfit(ModelKind::Speech) == "subtitles.model.not_speech");
-    CHECK(read(GgufMaker().text("general.architecture", "qwen3_asr").make()).unfit(ModelKind::Speech) == "subtitles.model.other_program");
-    CHECK(read(GgufMaker().text("general.architecture", "whisper").make()).unfit(ModelKind::Speech) == "subtitles.model.other_speech");
-    CHECK(read("lmgg antigo").unfit(ModelKind::Speech) == "subtitles.model.other_speech");
-    CHECK(read(mmproj.make()).unfit(ModelKind::Speech) == "subtitles.model.is_companion");
-    const auto put = [&](const wchar_t* name, const std::string& bytes) { std::ofstream(dir / name, std::ios::binary | std::ios::trunc) << bytes; };
+    CHECK(m.asrText && m.onLlama() && m.unfit().empty());
+    CHECK(read(mmproj.make()).unfit() == "subtitles.model.is_companion");
     CHECK(m.findCompanion(file).empty());
     put(L"mmproj-outro.gguf", GgufMaker(mmproj).num("clip.audio.projection_dim", 1024).make());   // o do 0.6B
     put(L"mmproj-imagem.gguf", GgufMaker().text("general.architecture", "clip").num("clip.has_vision_encoder", 1).text("clip.projector_type", "qwen3vl_merger").num("clip.audio.projection_dim", 2048).make());
     CHECK(m.findCompanion(file).empty());
     put(L"MMPROJ-Тест.gguf", GgufMaker(mmproj).num("clip.audio.projection_dim", 2048).make());
     CHECK(m.findCompanion(file).filename() == L"MMPROJ-Тест.gguf");
+    // Qualquer jeito de ouvir, e "mmproj" em qualquer lugar do nome: ganha o mais parecido, mesmo maior.
+    put(L"módelo 模.mmproj-Q8_0.gguf", GgufMaker().text("general.architecture", "clip").num("clip.has_audio_encoder", 1).text("clip.audio.projector_type", "gemma4a").num("clip.audio.projection_dim", 2048).text("sobra", std::string(300, 'x')).make());
+    CHECK(m.findCompanion(file).filename() == L"módelo 模.mmproj-Q8_0.gguf");
+    put(L"mmproj-módelo 模.gguf", GgufMaker(mmproj).num("clip.audio.projection_dim", 2048).make());   // tão parecido quanto, e menor
+    CHECK(m.findCompanion(file).filename() == L"mmproj-módelo 模.gguf");
 
     // Cortado em qualquer ponto antes dos pesos, ou com lixo no meio: recusa, sem cair.
     const std::string good = chat.make();
-    for (size_t n = 0; n + 600 <= good.size(); n += 3) CHECK(!read(good.substr(0, n)).unfit(ModelKind::Translate).empty());
+    for (size_t n = 0; n + 600 <= good.size(); n += 3) CHECK(!read(good.substr(0, n)).unfit().empty());
     for (size_t at = 4; at < good.size() - 600; at += 5) {
         std::string bad = good;
         for (size_t k = 0; k < 4; ++k) bad[at + k] = '\xFF';
         read(bad);
     }
-    CHECK(read("<html>nao e modelo</html>").unfit(ModelKind::Translate) == "subtitles.model.not_gguf");
-    CHECK(ModelFile::read(dir).unfit(ModelKind::Translate) == "subtitles.model.unreadable");
-    CHECK(ModelFile::read(dir / L"nada.gguf").unfit(ModelKind::Translate) == "subtitles.model.unreadable");
+    CHECK(read("<html>nao e modelo</html>").unfit() == "subtitles.model.not_gguf");
+    CHECK(ModelFile::read(dir).unfit() == "subtitles.model.unreadable");
+    CHECK(ModelFile::read(dir / L"nada.gguf").unfit() == "subtitles.model.unreadable");
     fs::remove_all(dir);
 }
 
@@ -483,6 +500,17 @@ static void testCutter() {
     CHECK(a.language == "Portuguese" && a.text == "Boa noite.");
     CHECK(AsrAnswer::read("language None<asr_text>").text.empty() && AsrAnswer::read("language None<asr_text>").language.empty());
     CHECK(AsrAnswer::read("só texto").text == "só texto" && AsrAnswer::read("language Chinese,English<asr_text>x").language == "Chinese");
+
+    // Os que não têm formato próprio.
+    CHECK(plainSpeech("\n\"Habari za\nasubuhi.\"\n", true) == "Habari za asubuhi." && plainSpeech("“Olá.”", true) == "Olá.");
+    CHECK(plainSpeech("\"Habari za", false) == "Habari za" && plainSpeech("Habari za asubuhi.\"", true) == "Habari za asubuhi.");
+    CHECK(plainSpeech("\"Sim\", disse ele.", true) == "\"Sim\", disse ele." && plainSpeech("Ele disse \"sim\"", true) == "Ele disse \"sim\"");
+    CHECK(plainSpeech("<think>hmm\n</think>\n\nBoa noite", true) == "Boa noite" && plainSpeech("hmm</think>Boa noite", true) == "Boa noite" && plainSpeech("<think>sem fim", true).empty());
+    CHECK(closesThinking("<|im_start|>assistant\n<think>\n") == "\n</think>\n\n" && closesThinking("<think>\n\n</think>\n\n").empty() && closesThinking("assistant\n").empty());
+    CHECK(emptyThinking("\n<think>\nOkay") == "<think>\n\n</think>\n\n" && emptyThinking("Boa noite").empty());
+    CHECK(joined("Boa", " noite") == "Boa noite" && joined("Boa", "noite") == "Boa noite" && joined("Boa", ", sim") == "Boa, sim" && joined("今天，", "天气") == "今天，天气" && joined("", "x") == "x");
+    CHECK(agreed("Boa noite a tod", "Boa noite a todos") == "Boa noite a" && agreed("Boa noite", "Boa noite a") == "Boa noite" && agreed("Boa", "Boas").empty());
+    CHECK(agreed("今天天气", "今天下雨") == "今天" && agreed("", "Boa").empty() && agreed("Mas ele", "Ela").empty());
 }
 
 // Os estados que a tela mostra ao escolher modelo e ao atualizar o llama.cpp.
@@ -506,14 +534,14 @@ static void testModelsAndUpdate() {
         CHECK(!s.busy() && model().test == Test::Rejected && model().reasonKey == "subtitles.model.not_gguf" && model().chosen.empty());
         t += o.prepareMs;
         CHECK(s.status().state == Svc::Listening);
-        s.chooseModel(ModelKind::Translate, "D:\\Modelos\\warn_slow.gguf");
+        s.chooseModel(ModelKind::Translate, "D:\\Modelos\\meu.gguf");
         t += o.testMs;
-        CHECK(model().test == Test::Accepted && model().chosen == "D:\\Modelos\\warn_slow.gguf" && model().warningKeys.size() == 1);
+        CHECK(model().test == Test::Accepted && model().chosen == "D:\\Modelos\\meu.gguf");
         s.chooseModel(ModelKind::Translate, "D:/outro.gguf");
         s.cancelTask();
         CHECK(!s.busy() && model().test == Test::None && !model().chosen.empty());   // cancelar mantém o que valia
         s.chooseModel(ModelKind::Translate, "");
-        CHECK(model().chosen.empty() && model().warningKeys.empty() && !s.busy());
+        CHECK(model().chosen.empty() && !s.busy());
     }
     {   // modelo que precisa de um segundo arquivo
         FakeSubtitleService s(o);
@@ -521,16 +549,18 @@ static void testModelsAndUpdate() {
         s.chooseCompanion(ModelKind::Speech, "D:/m/mmproj.gguf");   // ninguém pediu: ignora
         CHECK(speech().test == Test::None && !s.busy());
         s.chooseModel(ModelKind::Speech, "D:/m/needs_companion.gguf");
-        CHECK(speech().test == Test::NeedsCompanion && !s.busy() && !speech().companionHint.empty() && speech().chosen.empty());
+        t += o.testMs;   // primeiro abre, para ver se ouve sozinho
+        CHECK(speech().test == Test::NeedsCompanion && speech().reasonKey.empty() && !s.busy() && !speech().companionHint.empty() && speech().chosen.empty());
         s.chooseCompanion(ModelKind::Speech, "D:/m/companion_wrong.gguf");
         CHECK(speech().test == Test::NeedsCompanion && speech().reasonKey == "subtitles.model.companion_wrong");
         s.cancelTask();
         CHECK(speech().test == Test::None && speech().testing.empty() && speech().reasonKey.empty());
         s.chooseModel(ModelKind::Speech, "D:/m/needs_companion.gguf");
+        t += o.testMs;
         s.chooseCompanion(ModelKind::Speech, "D:/m/mmproj.gguf");
         CHECK(speech().test == Test::Testing && s.busy() && speech().companionHint.empty() && !s.runtime().speechToo);
         t += o.testMs;
-        CHECK(speech().test == Test::Accepted && speech().companion == "D:/m/mmproj.gguf" && s.runtime().speechToo);
+        CHECK(speech().test == Test::Accepted && speech().companion == "D:/m/mmproj.gguf" && speech().takesCompanion && s.runtime().speechToo);
         s.chooseCompanion(ModelKind::Speech, "D:/m/companion_wrong.gguf");   // trocar o que está em uso
         CHECK(speech().test == Test::NeedsCompanion && speech().companion == "D:/m/mmproj.gguf");
         s.cancelTask();
@@ -542,7 +572,15 @@ static void testModelsAndUpdate() {
         CHECK(speech().companion == "D:\\m\\mmproj-with_companion.gguf");
         s.chooseModel(ModelKind::Speech, "D:/m/outro.gguf");
         t += o.testMs;
-        CHECK(speech().chosen == "D:/m/outro.gguf" && speech().companion.empty() && !s.runtime().speechToo);
+        CHECK(speech().chosen == "D:/m/outro.gguf" && speech().companion.empty() && speech().takesCompanion && s.runtime().speechToo);
+        s.chooseCompanion(ModelKind::Speech, "D:/m/mmproj.gguf");   // ouve sozinho, mas aceita um
+        t += o.testMs;
+        CHECK(speech().test == Test::Accepted && speech().companion == "D:/m/mmproj.gguf");
+        s.chooseModel(ModelKind::Speech, "D:/m/nemo.gguf");
+        t += o.testMs;
+        CHECK(speech().chosen == "D:/m/nemo.gguf" && !speech().takesCompanion && !s.runtime().speechToo);
+        s.chooseCompanion(ModelKind::Speech, "D:/m/mmproj.gguf");
+        CHECK(!s.busy());
     }
     {
         FakeSubtitleService s(o);
@@ -564,6 +602,13 @@ static void testModelsAndUpdate() {
         s.restoreOriginal();
         CHECK(s.runtime().current == "b13723" && !s.busy());
     }
+    // Falta de memória na placa e lentidão não recusam, nem o que o app recusava pelo tipo.
+    for (const char* name : {"memory.gguf", "too_slow.gguf", "not_speech.gguf", "warn_unknown.gguf"}) {
+        FakeSubtitleService s(o);
+        s.chooseModel(ModelKind::Speech, name);
+        t += o.testMs;
+        CHECK(s.model(ModelKind::Speech).test == Test::Accepted);
+    }
     for (const char* key : kUpdateReasons) {
         o.updateFailWith = key;
         FakeSubtitleService s(o);
@@ -578,6 +623,98 @@ static void testModelsAndUpdate() {
     }
 }
 
+// O som de captação: equalização, volume e limitador.
+static void testCapture() {
+    using V = std::vector<float>;
+    const auto tone = [](double hz, float level, int n = 16000) {
+        V v(size_t(n), 0.f);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = level * float(std::sin(2 * 3.14159265358979 * hz * double(i) / 16000));
+        return v;
+    };
+    const auto run = [](V v, int volume, bool cut, size_t block = 512, V* loose = nullptr) {
+        CaptureFilter f;
+        f.set(volume, cut);
+        f.reset();
+        V l(v.size());
+        for (size_t at = 0; at < v.size(); at += block) f.run(v.data() + at, l.data() + at, std::min(block, v.size() - at));
+        if (loose) *loose = l;
+        return v;
+    };
+    const auto rms = [](const V& v) {   // da segunda metade: os filtros já assentaram
+        double s = 0;
+        for (size_t i = v.size() / 2; i < v.size(); ++i) s += double(v[i]) * v[i];
+        return std::sqrt(s / double(v.size() - v.size() / 2));
+    };
+    const auto peak = [](const V& v) { float p = 0; for (const float x : v) p = std::max(p, std::abs(x)); return p; };
+    const auto db = [&](double hz) { const V v = tone(hz, .1f); return 20 * std::log10(rms(run(v, 100, true)) / rms(v)); };
+
+    V odd = tone(440, 1.4f);   // padrão: idêntico, mesmo acima de 1
+    odd[7] = 1e-42f;
+    CHECK(run(odd, 100, false) == odd);
+    V twice = tone(440, .1f);
+    for (auto& x : twice) x *= 2;
+    CHECK(run(tone(440, .1f), 200, false) == twice);
+    V loose;
+    const V loud = run(tone(440, .8f), 500, true, 512, &loose);
+    CHECK(peak(loud) <= .9501f && rms(loud) > .5 && peak(loose) > 2);
+    CHECK(peak(run(tone(440, .8f), 500, false)) <= .9501f);
+
+    CHECK(db(60) < -25 && db(100) < -15);
+    CHECK(std::abs(db(1000)) < 1.5);
+    CHECK(db(2500) > 3.5 && db(2500) < 6);
+    CHECK(db(6000) > 2);
+
+    for (const size_t block : {size_t(1), size_t(37), size_t(5120)}) CHECK(run(tone(300, .5f), 350, true, block) == run(tone(300, .5f), 350, true));
+
+    // Ligar e desligar com o som correndo: sem degrau, e no fim volta a ser idêntico.
+    {
+        CaptureFilter f;
+        V v = tone(200, .3f, 48000), l(v.size());
+        const V was = v;
+        f.run(v.data(), l.data(), 16000);
+        f.set(300, true);
+        f.run(v.data() + 16000, l.data(), 8000);
+        f.set(100, false);
+        f.run(v.data() + 24000, l.data(), 24000);
+        float jump = 0;
+        for (size_t i = 1; i < v.size(); ++i) jump = std::max(jump, std::abs(v[i] - v[i - 1]));
+        CHECK(jump < .1f && !f.active());
+        CHECK(std::equal(v.begin(), v.begin() + 16000, was.begin()) && std::equal(v.end() - 8000, v.end(), was.end() - 8000));
+    }
+    // Número estragado não fica preso no filtro.
+    V bad = tone(1000, .1f);
+    bad[100] = std::numeric_limits<float>::quiet_NaN();
+    bad[200] = std::numeric_limits<float>::infinity();
+    bad[300] = 1e30f;
+    const V fine = run(bad, 200, true);
+    CHECK(std::all_of(fine.begin(), fine.end(), [](float x) { return std::isfinite(x) && std::abs(x) <= .9501f; }) && rms(fine) > .1);
+
+    // Silêncio, e depois um chiado baixo que, a 500%, passa do limiar: não fica como frase aberta.
+    const auto openMs = [&](int volume, float noise, float voice) {
+        V v(16000 * 24, 0.f);
+        unsigned seed = 1;
+        for (size_t i = 16000 * 2; i < v.size(); ++i) {
+            seed = seed * 1103515245 + 12345;
+            v[i] = noise * (float(seed >> 16 & 0x7FFF) / 16384.f - 1);
+            if (i > 16000 * 10 && i / 3200 % 5) v[i] += voice * float(std::sin(double(i) * .15));   // 800 ms sim, 200 ms não
+        }
+        V l;
+        v = run(v, volume, false, 512, &l);
+        SpeechCutter cut;
+        int early = 0, late = 0;
+        for (size_t at = 0; at + 320 <= v.size(); at += 320) {
+            cut.push(v.data() + at, 320, volume == 100 ? nullptr : l.data() + at);
+            for (SpeechCutter::Piece p; cut.next(p);) if (p.final) cut.done(p);
+            (at < 16000 * 10 ? early : late) += cut.speaking() ? 20 : 0;
+        }
+        return std::pair(early, late);
+    };
+    CHECK(openMs(100, .002f, 0).first == 0);
+    CHECK(openMs(500, .002f, 0).first < 6500 && openMs(500, .002f, 0).second == 0);
+    CHECK(openMs(500, .01f, .2f).second > 12000);   // a voz já alta, com o limitador trabalhando, ainda é ouvida
+    CHECK(openMs(100, 0, .002f).second == 0 && openMs(500, 0, .002f).second > 12000);   // e a baixa demais passa a ser
+}
+
 int main() {
     testPhrases();
     testTinyText();
@@ -586,6 +723,7 @@ int main() {
     testModelsAndUpdate();
     testModelFile();
     testCutter();
+    testCapture();
     testLanguage();
     testPages();
     testTimeline();

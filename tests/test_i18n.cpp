@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     }
 
     // 2. Código: chaves que existem, e nenhum texto fixo nas telas.
-    const std::regex key(R"re("((?:nav|common|selection|type|count|ago|channel|browser|favorites|playlists|add|rename|remove|check|player|config|app|playlist\.error|check\.abort|subs|models|look|tiny|subtitles\.(?:error|model|update|tiny))\.[a-z0-9_.]+)")re");
+    const std::regex key(R"re("((?:nav|common|selection|type|count|ago|channel|browser|favorites|playlists|add|rename|remove|check|player|config|app|playlist\.error|check\.abort|subs|models|look|capture|tiny|subtitles\.(?:error|model|update|tiny))\.[a-z0-9_.]+)")re");
     std::set<std::string> used;
     for (const char* dir : {"ui", "app", "player", "core", "subtitles", "subtitles/helper", "."}) {
         for (const auto& e : fs::directory_iterator(src / dir)) {
